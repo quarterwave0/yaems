@@ -10,7 +10,7 @@ YAEMS is an agent-first 2.5D method of moments (MoM) RF solver and a 2D finite e
 
 First, install it:
 
-`claude mcp add --scope user yaems -- npx -y yaems mcp`
+`claude mcp add --scope user yaems -- npx -y @remdemango/yaems mcp`
 
 Then, design as normal. When needed, your agent can call for YAEMS, which usually results in a design loop that looks something like this:
 
@@ -67,7 +67,7 @@ Q: Detailed docs?
 - GitHub wiki, hopefully. It will eventually have all of the details about the innards of YAEMS and benchmark results/interpretations.
 
 Q: Bug reports / suggestions?
-- Open an issue. Please use best practices for issues, or I will frown and be sad reading them. If it is pertinent, use `npx -y yaems report {id} "{issue}"` and attach it to the ticket. Do be careful, as it may contain layout information.
+- Open an issue. Please use best practices for issues, or I will frown and be sad reading them. If it is pertinent, use `npx -y @remdemango/yaems report {id} "{issue}"` and attach it to the ticket. Do be careful, as it may contain layout information.
 
 Made with ❤️ in California
 

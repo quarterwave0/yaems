@@ -7,7 +7,7 @@
   "packages": [
     {
       "registryType": "npm",
-      "identifier": "yaems",
+      "identifier": "@remdemango/yaems",
       "version": "0.1.0",
       "runtimeHint": "npx",
       "transport": {"type": "stdio"},
