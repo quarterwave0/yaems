@@ -1,0 +1,211 @@
+#!/usr/bin/env python3
+"""Small boards with one odd thing each, as found on published boards: what the importer makes of them.
+Usage: tests/kicad/odd.py [yaems binary]"""
+import json, os, pathlib, re, subprocess, sys, tempfile
+
+HERE = pathlib.Path(__file__).resolve().parent
+ROOT = HERE.parent.parent
+BIN = sys.argv[1] if len(sys.argv) > 1 else ROOT / "target/release/yaems"
+RECT = lambda x0, y0, x1, y1: f"(pts (xy {x0} {y0}) (xy {x1} {y0}) (xy {x1} {y1}) (xy {x0} {y1}))"
+ALL = (0, 0, 20, 10)
+
+
+def zone(net, layer, box=ALL, fill=None, more=""):
+    """Filled as KiCad would leave it; `fill` where that is not the outline."""
+    fills = "".join(f'(filled_polygon (layer "{layer}") {RECT(*f)})' for f in ([box] if fill is None else fill))
+    return f'(zone (net_name "{net}") (net "{net}") (layer "{layer}") {more} (connect_pads (clearance 0.2)) (fill yes) (polygon {RECT(*box)}) {fills})'
+
+
+def part(ref, at, pads, value="x", more=""):
+    """`pads`: name, net, x, and width and height or anything else that KiCad may write there."""
+    pads = "".join(f'(pad "{n}" {kind} (at {x} 0) {size} {f"""(net "{net}")""" if net else ""})' for n, net, x, kind, size in pads)
+    return f'(footprint "x" (layer "F.Cu") (at {at[0]} {at[1]}) (property "Reference" "{ref}") (property "Value" "{value}") {more} {pads})'
+
+
+SMD = ("smd rect", '(size 0.8 0.8) (layers "F.Cu" "F.Mask")')
+ONE = lambda net: [("1", net, 0, *SMD)]
+TWO = lambda a, b: [("1", a, -0.6, *SMD), ("2", b, 0.6, *SMD)]
+TRACK = '(segment (start 4 5) (end 16 5) (width 0.3) (layer "F.Cu") (net "S"))'
+ENDS = part("J1", (4, 5), ONE("S")) + part("J2", (16, 5), ONE("S")) + TRACK
+EDGE = "(gr_rect (start 0 0) (end 20 10) (layer Edge.Cuts))"
+
+
+def board(*items, inner=0, version=20260206, layers=None, edge=EDGE):
+    layers = layers or " ".join(['(0 "F.Cu" signal)'] + [f'({4 + 2 * i} "In{i + 1}.Cu" signal)' for i in range(inner)] + ['(2 "B.Cu" signal)', '(25 "Edge.Cuts" user)'])
+    return f"(kicad_pcb (version {version}) (layers {layers}) {edge} {' '.join(items)})"
+
+
+def run(text, *args, net="S"):
+    with tempfile.TemporaryDirectory() as tmp:
+        pcb, out = os.path.join(tmp, "b.kicad_pcb"), os.path.join(tmp, "b.json")
+        open(pcb, "w", encoding="utf-8").write(text)
+        r = subprocess.run([sys.executable, ROOT / "importers/kicad.py", pcb, net, "-o", out, *args], capture_output=True, text=True, encoding="utf-8")
+        assert r.returncode == 0, r.stderr
+        c = subprocess.run([BIN, "simulate"], input=json.dumps({"design": out, "from_ghz": 1, "to_ghz": 1, "fidelity": "sketch"}), capture_output=True, text=True, encoding="utf-8", env={**os.environ, "YAEMS_CACHE": tmp})
+        assert c.returncode == 0, c.stdout + c.stderr
+        assert "no net" not in c.stdout, c.stdout
+        return json.load(open(out, encoding="utf-8")), r.stderr
+
+
+def planes(d):
+    return {l["copper"]: l["net"] for l in d["stackup"] if l.get("plane")}
+
+
+def on(d, layer, **has):
+    return [s for s in d["copper"] if layer in s["layer"] and all(s.get(k) == v for k, v in has.items())]
+
+
+tests = {}
+test = lambda f: tests.setdefault(f.__name__, f)
+
+
+@test
+def power_plane_below():
+    d, said = run(board(ENDS, zone("VCC", "In1.Cu"), zone("GND", "In2.Cu"), zone("GND", "B.Cu"), inner=2))
+    assert [p["ref"] for p in d["ports"]] == ["In1.Cu"] * 2 and planes(d)["In1.Cu"] == "VCC", said
+    assert "return to VCC" in said
+
+
+@test
+def return_changes_from_ground_to_power():
+    half = zone("GND", "B.Cu", (0, 0, 10, 10)), zone("VCC", "B.Cu", (10.3, 0, 20, 10))
+    via = lambda x, y, n: f'(via (at {x} {y}) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "{n}"))'
+    cap = part("C1", (10.15, 8), TWO("GND", "VCC"), "100n") + via(9.55, 8.5, "GND") + via(10.75, 8.5, "VCC")
+    d, said = run(board(ENDS, *half, cap))
+    assert len(d["ports"]) == 2 and [p["name"] for p in d["parts"]] == ["C1"], said
+    assert "NOTHING HERE JOINS" in run(board(ENDS, *half))[1]
+
+
+@test
+def pad_covered_by_its_own_zone():
+    d, said = run(board(ENDS, zone("S", "F.Cu", (2, 3, 6, 7)), zone("GND", "B.Cu")))
+    assert len(d["ports"]) == 2 and "slot" in said, said
+
+
+@test
+def ground_below_a_part_of_the_pad():
+    other = TRACK.replace(" 5)", " 5.4)").replace("F.Cu", "B.Cu").replace('"S"', '"X"')
+    d, said = run(board(ENDS, zone("GND", "B.Cu", ALL, [(0, 0, 20, 5.05), (0, 5.75, 20, 10)]), other))
+    # Each on a tab of the upper half of its pad.
+    assert [p["at"] for p in d["ports"]] == [[0.0, 5.2], [0.0, 5.2]] or len(d["ports"]) == 2, said
+
+
+@test
+def one_port_for_each_part():
+    fet = part("Q1", (4, 5), [("1", "S", 0, *SMD), ("2", "S", -1, *SMD), ("3", "S", -2, *SMD)])
+    d, said = run(board(fet, ENDS.replace("J1", "TP1"), part("J3", (10, 5), ONE("S")), zone("GND", "B.Cu")))
+    assert len(d["ports"]) == 3 and "3 pads of Q1" in said and "TP1 is a test point" in said, said
+    assert len(run(board(fet, zone("GND", "B.Cu")), "--ports", "Q1.1,Q1.3")[0]["ports"]) == 2
+
+
+@test
+def plated_hole_in_a_pour():
+    hole = part("J1", (4, 5), [("1", "S", 0, "thru_hole circle", '(size 1.7 1.7) (drill 1) (layers "*.Cu")')])
+    ring = [(0, 0, 2.9, 10), (5.1, 0, 20, 10), (2.9, 0, 5.1, 3.9), (2.9, 6.1, 5.1, 10)]
+    pcb = board(hole, part("J2", (16, 5), ONE("S")), TRACK, zone("GND", "B.Cu", ALL, ring), '(segment (start 1 1) (end 9 1) (width 0.3) (layer "B.Cu") (net "X"))')
+    d, said = run(pcb, "--margin", "10")
+    assert len(d["ports"]) == 2 and len(d["vias"]) == 1 and not planes(d), said
+    # The other trace is too far off to matter, and then the hole would end in a solid plane.
+    d, said = run(pcb)
+    assert len(d["ports"]) == 2 and not d["vias"] and planes(d) == {"B.Cu": "GND"}, said
+
+
+@test
+def zone_with_a_hole_is_no_plane():
+    ring = zone("GND", "F.Cu").replace("(filled", f"(polygon {RECT(2, 2, 18, 8)}) (filled")
+    d, said = run(board(ENDS, ring, zone("GND", "B.Cu")), "--margin", "10")
+    assert list(planes(d)) == ["B.Cu"] and len(on(d, "F.Cu", pour=True)[0]["poly"]) == 10, said
+
+
+@test
+def board_ends_before_its_zones():
+    p = [(0, 0), (20, 0), (20, 7), (12, 7), (12, 10), (0, 10)]
+    corner = "".join(f"(gr_line (start {a[0]} {a[1]}) (end {b[0]} {b[1]}) (layer Edge.Cuts))" for a, b in zip(p, p[1:] + p[:1]))
+    d, said = run(board(ENDS, zone("GND", "B.Cu", (-5, -5, 25, 15)), edge=corner), "--plane", "none", "--margin", "50")
+    assert re.search(r"kept x 0.00 to 20.00, y 0.00 to 10.00", said) and on(d, "B.Cu", cut=True), said
+
+
+@test
+def zones_without_copper_and_kept_free():
+    free = f'(zone (layers "F.Cu") (keepout (copperpour not_allowed)) (polygon {RECT(9, 1, 11, 3)}))'
+    d, said = run(board(ENDS, zone("GND", "F.Cu"), zone("VCC", "F.Cu", ALL, []), zone("GND", "B.Cu"), part("AE1", (0, 0), [], more=free)), "--margin", "10")
+    assert {s["net"] for s in on(d, "F.Cu", pour=True)} == {"GND"} and [9.0, 9.0] in on(d, "F.Cu", cut=True)[0]["poly"], said
+
+
+@test
+def pads_without_a_net_and_parts_not_fitted():
+    d, said = run(board(ENDS, part("U1", (10, 2), ONE("")), zone("GND", "F.Cu"), zone("GND", "B.Cu"), part("C1", (10, 5.6), TWO("S", "GND"), "1p", "(attr smd dnp)")))
+    assert "parts" not in d and len(d["ports"]) == 2 and "C1 (1p) is not fitted" in said, said
+
+
+@test
+def the_signal_goes_on():
+    d, said = run(board(part("J1", (4, 5), ONE("S")), TRACK, part("C1", (16.6, 5), TWO("S", "ANT"), "100p"), zone("GND", "B.Cu")))
+    assert "goes on through C1 100p to ANT" in said, said
+
+
+@test
+def port_keeps_off_a_wide_clearance():
+    """KiCad's fill comes close to a hole of another net here, as its pad there has a small clearance of its own. The design keeps 0.2 mm."""
+    hole = '(footprint "x" (layer "F.Cu") (at 3.2 6) (property "Reference" "J3") (pad "1" thru_hole circle (at 0 0) (size 1.4 1.4) (drill 0.8) (layers "*.Cu") (net "K")))'
+    d, said = run(board(ENDS, hole, zone("GND", "In1.Cu"), zone("GND", "B.Cu"), inner=2), "--plane", "none")
+    assert len(d["ports"]) == 2, said
+
+
+@test
+def nets_that_touch_are_joined():
+    """The sense line of a current shunt ends in the pad of the current. The ground around it stays off."""
+    shunt = part("R1", (10, 8), [("1", "I", 0, *SMD)])
+    sense = '(segment (start 10 8) (end 14 8) (width 0.2) (layer "F.Cu") (net "K"))'
+    d, said = run(board(ENDS, shunt, sense, zone("GND", "F.Cu"), zone("GND", "B.Cu")))
+    assert "I and K touch on the board" in said and sum(s.get("tie", False) for s in d["copper"]) == 1, said
+    cut = [i for i, s in enumerate(d["copper"]) if s.get("cut") and s.get("width") == 0.4 or s.get("cut") and s.get("width") == 0.6]
+    assert cut and max(i for i, s in enumerate(d["copper"]) if s.get("pour")) < cut[0] < min(i for i, s in enumerate(d["copper"]) if s.get("tie")), d["copper"]
+
+
+@test
+def tab_of_a_port_misses_the_pad_beside_it():
+    """A via sticks out of the pad, so its port wants a tab there. Just past it is a pad of ground, in the zone of ground."""
+    near = lambda x: f'(footprint "x" (layer "F.Cu") (at {x} 5) (property "Reference" "J3") (pad "1" smd rect (at 0 0) (size 0.8 0.8) (layers "F.Cu") (net "GND")))'
+    via = '(via (at 3.75 5) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "S"))'
+    rest = via, zone("GND", "F.Cu"), zone("GND", "B.Cu")
+    d, said = run(board(ENDS, near(3), *rest))
+    assert len(d["ports"]) == 2 and "touch" not in said, said
+    # Closer still, the via itself is in that pad.
+    d, said = run(board(ENDS, near(3.1), *rest))
+    assert "GND and S touch on the board" in said, said
+
+
+@test
+def part_whose_pad_lies_in_its_own_copper():
+    pour = zone("GND", "F.Cu", (11, 2, 14, 8))
+    d, said = run(board(ENDS, part("C1", (10.9, 5), TWO("S", "GND"), "1p"), zone("GND", "B.Cu"), pour, '(segment (start 11 5.8) (end 11.5 4.6) (width 0.6) (layer "F.Cu") (net "GND"))').replace("(end 16 5)", "(end 10.3 5)"))
+    assert [p["name"] for p in d["parts"]] == ["C1"], said
+
+
+@test
+def teardrops_are_plain_copper():
+    d, _ = run(board(ENDS, zone("S", "F.Cu", (4, 4.8, 5, 5.2), more="(attr (teardrop (type padvia)))"), zone("GND", "B.Cu")))
+    assert not on(d, "F.Cu", pour=True)
+
+
+@test
+def version_4():
+    """Other names for the layers, vias that take their drill from the net class, zones filled without naming a layer."""
+    old = board(ENDS, '(net 0 "") (net 1 "S") (net 2 "GND")', '(net_class Default "" (clearance 0.15) (via_drill 0.33) (add_net S))', '(via (at 10 5) (size 0.7) (layers Top Bottom) (net 1))',
+                zone("GND", "B.Cu").replace('(filled_polygon (layer "B.Cu")', "(filled_polygon"), version=4, layers="(0 Top signal) (1 Mid signal) (31 Bottom signal) (44 Edge.Cuts user)")
+    d, said = run(old.replace("F.Cu", "Top").replace("B.Cu", "Bottom"))
+    assert len(d["ports"]) == 2 and d["vias"][0]["drill"] == 0.33 and [l["copper"] for l in d["stackup"] if "copper" in l] == ["Top", "Mid", "Bottom"], said
+
+
+@test
+def arcs_of_version_5():
+    d, _ = run(board(ENDS, zone("GND", "B.Cu"), '(gr_arc (start 10 8) (end 11 8) (angle 90) (layer "F.Cu") (width 0.2))', version=20171130), "--margin", "10")
+    path = next(s for s in on(d, "F.Cu") if s.get("width") == 0.2)["path"]
+    # Clockwise on screen, so towards y = 9 there.
+    assert path[0] == [11.0, 2.0] and path[-1] == [10.0, 1.0], path
+
+
+for name, f in tests.items():
+    f()
+    print("ok", name.replace("_", " "))

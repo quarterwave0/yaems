@@ -1,0 +1,22 @@
+{
+  "params": {"w50": 1.07, "wr": 1.0, "c": 3.0, "s12": 0.31, "s23": 0.37, "arm": 17.08, "t": 3.65, "xf": 8, "x1": 0, "x2": "x1 + c + wr + s12", "x3": "x2 + c + wr + s23", "x4": "x3 + c + wr + s23", "x5": "x4 + c + wr + s12"},
+  "stackup": [
+    {"copper": "top", "t": 0.035, "rough_um": 1.0},
+    {"er": 3.66, "tand": 0.0037, "h": 0.508, "at_ghz": 10},
+    {"copper": "gnd", "t": 0.035, "plane": true}
+  ],
+  "copper": [
+    {"layer": "top", "net": "IN", "path": [["-xf", "t"], [0, "t"]], "width": "w50"},
+    {"layer": "top", "net": "IN", "path": [["x1", "arm"], ["x1", 0], ["x1 + c", 0], ["x1 + c", "arm"]], "width": "wr"},
+    {"layer": "top", "net": "R2", "path": [["x2", 0], ["x2", "arm"], ["x2 + c", "arm"], ["x2 + c", 0]], "width": "wr"},
+    {"layer": "top", "net": "R3", "path": [["x3", "arm"], ["x3", 0], ["x3 + c", 0], ["x3 + c", "arm"]], "width": "wr"},
+    {"layer": "top", "net": "R4", "path": [["x4", 0], ["x4", "arm"], ["x4 + c", "arm"], ["x4 + c", 0]], "width": "wr"},
+    {"layer": "top", "net": "OUT", "path": [["x5", "arm"], ["x5", 0], ["x5 + c", 0], ["x5 + c", "arm"]], "width": "wr"},
+    {"layer": "top", "net": "OUT", "path": [["x5 + c", "t"], ["x5 + c + xf", "t"]], "width": "w50"}
+  ],
+  "ports": [
+    {"id": 1, "at": ["-xf", "t"], "layer": "top", "ref": "gnd", "z0": 50},
+    {"id": 2, "at": ["x5 + c + xf", "t"], "layer": "top", "ref": "gnd", "z0": 50}
+  ],
+  "sweep": {"from_ghz": 1.6, "to_ghz": 3.4}
+}

@@ -1,0 +1,97 @@
+{
+ "params": {
+  "w": 4.8,
+  "s": 4.8,
+  "L": 196
+ },
+ "stackup": [
+  {
+   "copper": "top",
+   "t": 0.035
+  },
+  {
+   "er": 2.2,
+   "tand": 0.0009,
+   "h": 1.55
+  },
+  {
+   "copper": "gnd",
+   "t": 0.035,
+   "plane": true
+  }
+ ],
+ "copper": [
+  {
+   "layer": "top",
+   "net": "A",
+   "path": [
+    [
+     0,
+     0
+    ],
+    [
+     "L",
+     0
+    ]
+   ],
+   "width": "w"
+  },
+  {
+   "layer": "top",
+   "net": "B",
+   "path": [
+    [
+     0,
+     "w+s"
+    ],
+    [
+     "L",
+     "w+s"
+    ]
+   ],
+   "width": "w"
+  }
+ ],
+ "ports": [
+  {
+   "id": 1,
+   "at": [
+    0,
+    0
+   ],
+   "layer": "top",
+   "ref": "gnd"
+  },
+  {
+   "id": 2,
+   "at": [
+    "L",
+    0
+   ],
+   "layer": "top",
+   "ref": "gnd"
+  },
+  {
+   "id": 3,
+   "at": [
+    0,
+    "w+s"
+   ],
+   "layer": "top",
+   "ref": "gnd"
+  },
+  {
+   "id": 4,
+   "at": [
+    "L",
+    "w+s"
+   ],
+   "layer": "top",
+   "ref": "gnd"
+  }
+ ],
+ "sweep": {
+  "from_ghz": 0.05,
+  "to_ghz": 5
+ }
+}

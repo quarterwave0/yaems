@@ -1,0 +1,28 @@
+{
+  "params": {"w": 1},
+  "stackup": [
+    {"copper": "top", "t": 0.035},
+    {"er": 4.3, "h": 1.5},
+    {"copper": "gnd", "t": 0.035, "plane": true}
+  ],
+  "copper": [
+    {"layer": "top", "net": "5V", "path": [[0, 0], [30, 0], [50, 15]], "width": "w"},
+    {"layer": "top", "net": "5V", "path": [[30, 0], [30, -15]], "width": 0.5},
+    {"layer": "top", "net": "GND", "rect": [-1, -5, 1, -3]},
+    {"layer": "top", "net": "GND", "rect": [49, 18, 51, 20]},
+    {"layer": "top", "net": "GND", "rect": [33, -16, 35, -14]}
+  ],
+  "vias": [
+    {"along": [[-0.5, -4], [0.5, -4]], "pitch": 1, "drill": 0.3, "net": "GND"},
+    {"along": [[49.5, 19], [50.5, 19]], "pitch": 1, "drill": 0.3, "net": "GND"},
+    {"at": [34, -15], "drill": 0.3, "net": "GND"}
+  ],
+  "dc": {
+    "max_drop_mv": 50,
+    "terminals": [
+      {"name": "USB", "at": [0, 0], "return": [0, -4], "layer": "top", "v": 5},
+      {"name": "LED", "at": [50, 15], "return": [50, 19], "layer": "top", "a": 2},
+      {"name": "MCU", "at": [30, -15], "return": [34, -15], "layer": "top", "a": 0.5}
+    ]
+  }
+}

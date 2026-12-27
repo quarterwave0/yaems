@@ -1,0 +1,26 @@
+{
+  "params": {"w": 0.75, "gap": 0.2, "off": "w/2 + gap + 0.4", "k": "0.267949*off", "x1": 9, "run": 8, "x2": "x1 + 0.866025*run", "y2": "0.5*run", "xe": 26, "pitch": 1.0},
+  "stackup": [
+    {"er": 3.5, "tand": 0.025, "h": 0.02, "mask": true},
+    {"copper": "top", "t": 0.035, "rough_um": 1.5},
+    {"er": 4.3, "tand": 0.018, "h": 0.8, "at_ghz": 5},
+    {"copper": "bot", "t": 0.035, "plane": true},
+    {"er": 3.5, "tand": 0.025, "h": 0.02, "mask": true}
+  ],
+  "copper": [
+    {"layer": "top", "net": "ANT", "path": [[0, 0], ["x1", 0], ["x2", "y2"], ["xe", "y2"]], "width": "w"},
+    {"layer": "top", "net": "GND", "pour": true, "clear": "gap", "rect": [0, -5, "xe", 9]},
+    {"layer": "top", "net": "GND", "circle": [4, 6.5, 1.0]}
+  ],
+  "vias": [
+    {"along": [[0.5, "off"], ["x1 - k", "off"], ["x2 - k", "y2 + off"], ["xe - 0.5", "y2 + off"]], "pitch": "pitch", "drill": 0.3, "pad": 0.6, "net": "GND"},
+    {"along": [[0.5, "-off"], ["x1 + k", "-off"], ["x2 + k", "y2 - off"], ["xe - 0.5", "y2 - off"]], "pitch": "pitch", "drill": 0.3, "pad": 0.6, "net": "GND"},
+    {"along": [[2, -3.8], [24, -3.8]], "pitch": 4, "drill": 0.3, "pad": 0.6, "net": "GND"},
+    {"along": [[2, 8], [24, 8]], "pitch": 4, "drill": 0.3, "pad": 0.6, "net": "GND"}
+  ],
+  "ports": [
+    {"id": 1, "at": [0, 0], "layer": "top", "ref": "bot", "z0": 50},
+    {"id": 2, "at": ["xe", "y2"], "layer": "top", "ref": "bot", "z0": 50}
+  ],
+  "sweep": {"from_ghz": 3, "to_ghz": 9}
+}

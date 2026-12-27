@@ -1,0 +1,120 @@
+{
+ "stackup": [
+  {
+   "copper": "top",
+   "t": 0.035
+  },
+  {
+   "er": 4.23,
+   "tand": 0.025,
+   "at_ghz": 2,
+   "h": 1.2
+  },
+  {
+   "copper": "gnd",
+   "t": 0.035,
+   "plane": true
+  }
+ ],
+ "copper": [
+  {
+   "layer": "top",
+   "net": "RF",
+   "path": [
+    [
+     0,
+     0
+    ],
+    [
+     20,
+     0
+    ]
+   ],
+   "width": 2.2
+  },
+  {
+   "layer": "top",
+   "net": "RF",
+   "path": [
+    [
+     20,
+     0
+    ],
+    [
+     28,
+     0
+    ]
+   ],
+   "width": 0.8
+  },
+  {
+   "layer": "top",
+   "net": "RF",
+   "path": [
+    [
+     28,
+     0
+    ],
+    [
+     35.9,
+     0
+    ]
+   ],
+   "width": 3.0
+  },
+  {
+   "layer": "top",
+   "net": "RF",
+   "path": [
+    [
+     35.9,
+     0
+    ],
+    [
+     43.9,
+     0
+    ]
+   ],
+   "width": 0.8
+  },
+  {
+   "layer": "top",
+   "net": "RF",
+   "path": [
+    [
+     43.9,
+     0
+    ],
+    [
+     63.9,
+     0
+    ]
+   ],
+   "width": 2.2
+  }
+ ],
+ "ports": [
+  {
+   "id": 1,
+   "at": [
+    0,
+    0
+   ],
+   "layer": "top",
+   "ref": "gnd"
+  },
+  {
+   "id": 2,
+   "at": [
+    63.9,
+    0
+   ],
+   "layer": "top",
+   "ref": "gnd"
+  }
+ ],
+ "sweep": {
+  "from_ghz": 0.2,
+  "to_ghz": 6
+ }
+}

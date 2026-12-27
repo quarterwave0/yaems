@@ -1,0 +1,30 @@
+{
+  "params": {"w_top": 0.35, "w_bot": 0.35, "via_drill": 0.3, "via_pad": 0.5, "via_clear": 0.25, "stitch": 1.0, "q": "0.707107*stitch", "xv": 9, "x1": 12, "y2": 5, "xe": 21},
+  "stackup": [
+    {"er": 3.5, "tand": 0.025, "h": 0.02, "mask": true},
+    {"copper": "top", "t": 0.035, "rough_um": 1.5},
+    {"er": 4.2, "tand": 0.018, "h": 0.2, "at_ghz": 1},
+    {"copper": "gnd1", "t": 0.0175, "plane": true, "net": "GND"},
+    {"er": 4.5, "tand": 0.018, "h": 1.1, "at_ghz": 1},
+    {"copper": "gnd2", "t": 0.0175, "plane": true, "net": "GND"},
+    {"er": 4.2, "tand": 0.018, "h": 0.2, "at_ghz": 1},
+    {"copper": "bot", "t": 0.035, "rough_um": 1.5},
+    {"er": 3.5, "tand": 0.025, "h": 0.02, "mask": true}
+  ],
+  "copper": [
+    {"layer": "top", "net": "RF", "path": [[0, 0], ["xv", 0]], "width": "w_top"},
+    {"layer": "bot", "net": "RF", "path": [["xv", 0], ["x1", 0], ["x1 + y2", "y2"], ["xe", "y2"]], "width": "w_bot"}
+  ],
+  "vias": [
+    {"at": ["xv", 0], "drill": "via_drill", "pad": "via_pad", "clear": "via_clear", "net": "RF"},
+    {"at": ["xv + q", "q"], "drill": 0.3, "pad": 0.5, "net": "GND"},
+    {"at": ["xv - q", "q"], "drill": 0.3, "pad": 0.5, "net": "GND"},
+    {"at": ["xv - q", "-q"], "drill": 0.3, "pad": 0.5, "net": "GND"},
+    {"at": ["xv + q", "-q"], "drill": 0.3, "pad": 0.5, "net": "GND"}
+  ],
+  "ports": [
+    {"id": 1, "at": [0, 0], "layer": "top", "ref": "gnd1", "z0": 50},
+    {"id": 2, "at": ["xe", "y2"], "layer": "bot", "ref": "gnd2", "z0": 50}
+  ],
+  "sweep": {"from_ghz": 0.5, "to_ghz": 6.5}
+}

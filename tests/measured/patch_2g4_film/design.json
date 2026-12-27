@@ -1,0 +1,96 @@
+{
+ "params": {
+  "Lp": 33.69,
+  "Wp": 41.75,
+  "y0": 16.06,
+  "g": 1.01,
+  "wf": 10.13,
+  "Lf": 17.89,
+  "w4": 1.61,
+  "L4": 17.47
+ },
+ "stackup": [
+  {
+   "copper": "top",
+   "t": 0.035
+  },
+  {
+   "er": 3.3,
+   "tand": 0.0025,
+   "h": 0.075
+  },
+  {
+   "copper": "gnd",
+   "t": 0.035,
+   "plane": true
+  }
+ ],
+ "copper": [
+  {
+   "layer": "top",
+   "net": "RF",
+   "rect": [
+    "-Wp/2",
+    "y0",
+    "Wp/2",
+    "Lp"
+   ]
+  },
+  {
+   "layer": "top",
+   "net": "RF",
+   "rect": [
+    "-Wp/2",
+    0,
+    "-wf/2-g",
+    "Lp"
+   ]
+  },
+  {
+   "layer": "top",
+   "net": "RF",
+   "rect": [
+    "wf/2+g",
+    0,
+    "Wp/2",
+    "Lp"
+   ]
+  },
+  {
+   "layer": "top",
+   "net": "RF",
+   "rect": [
+    "-wf/2",
+    "-Lf",
+    "wf/2",
+    "y0+1"
+   ]
+  },
+  {
+   "layer": "top",
+   "net": "RF",
+   "rect": [
+    "-w4/2",
+    "-Lf-L4",
+    "w4/2",
+    "-Lf"
+   ]
+  }
+ ],
+ "ports": [
+  {
+   "id": 1,
+   "at": [
+    0,
+    "-Lf-L4"
+   ],
+   "layer": "top",
+   "ref": "gnd",
+   "z0": 50
+  }
+ ],
+ "sweep": {
+  "from_ghz": 2.2,
+  "to_ghz": 2.7
+ }
+}

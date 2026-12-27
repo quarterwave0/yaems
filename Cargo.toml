@@ -1,0 +1,33 @@
+[package]
+name = "yaems"
+version = "0.1.0"
+edition = "2024"
+description = "Yet another electromagnetics simulator: agent-first 2.5D RF simulation for PCBs over MCP"
+license = "MIT"
+publish = false
+
+[dependencies]
+faer = { version = "0.24", default-features = false, features = ["std", "rayon", "linalg", "sparse-linalg"] }
+rayon = "1"
+serde = { version = "1", features = ["derive"] }
+# Numbers come back from the store as they were, so that a design keeps its handle.
+serde_json = { version = "1", features = ["float_roundtrip"] }
+spade = "2.15.1"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+strip = true
+
+[profile.dev]
+opt-level = 1
+[profile.dev.package."*"]
+opt-level = 3
+
+[lints.clippy]
+# `!(x > 0.0)` also catches what is not a number.
+neg_cmp_op_on_partial_ord = "allow"
+type_complexity = "allow"
+large_enum_variant = "allow"
+explicit_counter_loop = "allow"

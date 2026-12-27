@@ -1,0 +1,22 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.quarterwave0/yaems",
+  "description": "RF simulation for PCBs: S-parameters, antennas, filters, line impedance, voltage drop",
+  "repository": {"url": "https://github.com/quarterwave0/yaems", "source": "github"},
+  "version": "0.1.0",
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "yaems",
+      "version": "0.1.0",
+      "runtimeHint": "npx",
+      "transport": {"type": "stdio"},
+      "packageArguments": [{"type": "positional", "value": "mcp"}],
+      "environmentVariables": [
+        {"name": "YAEMS_THREADS", "description": "Most processor threads to use", "isRequired": false},
+        {"name": "YAEMS_MEMORY", "description": "Most memory for a solve, GB", "isRequired": false},
+        {"name": "YAEMS_GPU", "description": "0 to do without the GPU", "isRequired": false}
+      ]
+    }
+  ]
+}

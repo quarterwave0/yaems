@@ -1,0 +1,19 @@
+{
+  "stackup": [
+    {"er": 3.5, "tand": 0.025, "h": 0.015, "mask": true},
+    {"copper": "top", "t": 0.04},
+    {"er": 4.1, "tand": 0.018, "h": 0.11},
+    {"copper": "gnd", "t": 0.0175, "plane": true},
+    {"er": 4.4, "tand": 0.018, "h": 1.2},
+    {"copper": "pwr", "t": 0.0175, "plane": true},
+    {"er": 4.1, "tand": 0.018, "h": 0.11},
+    {"copper": "bot", "t": 0.04},
+    {"er": 3.5, "tand": 0.025, "h": 0.015, "mask": true}
+  ],
+  "f_ghz": 2.5,
+  "lines": [
+    {"name": "single", "layer": "top", "w": "?", "z0": 50},
+    {"name": "pair", "layer": "top", "w": "?", "s": 0.15, "zdiff": 100},
+    {"name": "with ground beside it", "layer": "top", "w": "?", "gap": 0.15, "z0": 50}
+  ]
+}

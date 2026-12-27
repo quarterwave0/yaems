@@ -1,0 +1,8 @@
+{
+  "name": "yaems",
+  "description": "YAEMS, an RF simulator for PCBs that AI agents use over MCP",
+  "owner": {"name": "The YAEMS authors"},
+  "plugins": [
+    {"name": "yaems", "source": "./packaging/plugin", "description": "RF simulation for PCBs: S-parameters of traces, filters and antennas, tuning, line impedance and voltage drop"}
+  ]
+}

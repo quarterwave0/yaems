@@ -1,0 +1,21 @@
+{
+  "params": {"W": 16.9, "L": 12.5, "wf": 3.25, "inset": 4.2, "notch": 1.0, "lf": 11},
+  "stackup": [
+    {"copper": "top", "t": 0.035, "rough_um": 1.0},
+    {"er": 3.66, "tand": 0.0037, "h": 1.524, "at_ghz": 10},
+    {"copper": "gnd", "t": 0.035, "plane": true}
+  ],
+  "copper": [
+    {"layer": "top", "net": "ANT", "rect": ["-W/2", 0, "W/2", "L"]},
+    {"layer": "top", "cut": true, "rect": ["-wf/2 - notch", -0.5, "wf/2 + notch", "inset"]},
+    {"layer": "top", "net": "ANT", "path": [[0, "-lf"], [0, "inset + 0.1"]], "width": "wf"}
+  ],
+  "ports": [
+    {"id": 1, "at": [0, "-lf"], "layer": "top", "ref": "gnd", "z0": 50}
+  ],
+  "sweep": {"from_ghz": 5.2, "to_ghz": 6.4},
+  "goals": [
+    {"s": "S11", "from_ghz": 5.76, "to_ghz": 5.84, "max_db": -10},
+    {"s": "Eff1", "from_ghz": 5.76, "to_ghz": 5.84, "min_pct": 65}
+  ]
+}

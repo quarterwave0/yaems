@@ -1,0 +1,20 @@
+{
+  "params": {"L": 49.85, "wq": 0.75, "lq": 29.0, "wf": 5.75, "lf": 8, "hL": "L/2", "xq": "hL + lq", "xe": "xq + lf"},
+  "stackup": [
+    {"copper": "top", "t": 0.035, "rough_um": 1.0},
+    {"er": 3.45, "tand": 0.002, "h": 2.54, "at_ghz": 10},
+    {"copper": "gnd", "t": 0.035, "plane": true}
+  ],
+  "copper": [
+    {"layer": "top", "net": "ANT", "rect": ["-hL", "-hL", "hL", "hL"]},
+    {"layer": "top", "net": "ANT", "path": [["-xq", 0], ["-hL", 0]], "width": "wq"},
+    {"layer": "top", "net": "ANT", "path": [["-xe", 0], ["-xq", 0]], "width": "wf"},
+    {"layer": "top", "net": "ANT", "path": [[0, "-xq"], [0, "-hL"]], "width": "wq"},
+    {"layer": "top", "net": "ANT", "path": [[0, "-xe"], [0, "-xq"]], "width": "wf"}
+  ],
+  "ports": [
+    {"id": 1, "at": ["-xe", 0], "layer": "top", "ref": "gnd", "z0": 50},
+    {"id": 2, "at": [0, "-xe"], "layer": "top", "ref": "gnd", "z0": 50}
+  ],
+  "sweep": {"from_ghz": 1.5, "to_ghz": 1.65}
+}

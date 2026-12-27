@@ -1,0 +1,62 @@
+{
+  "params": {"island": 38, "drill": 0.3},
+  "stackup": [
+    {"er": 3.5, "tand": 0.02, "h": 0.02, "mask": true},
+    {"copper": "top", "t": 0.035},
+    {"er": 4.4, "tand": 0.02, "h": 0.21},
+    {"copper": "gnd", "t": 0.0175, "plane": true},
+    {"er": 4.4, "tand": 0.02, "h": 1.1},
+    {"copper": "pwr", "t": 0.0175},
+    {"er": 4.4, "tand": 0.02, "h": 0.21},
+    {"copper": "bot", "t": 0.035},
+    {"er": 3.5, "tand": 0.02, "h": 0.02, "mask": true}
+  ],
+  "copper": [
+    {"layer": "top", "net": "5V", "rect": [5, 24, 9, 28]},
+    {"layer": "top", "net": "5V", "rect": [8, 22, 15, 30]},
+    {"layer": "top", "net": "GND", "rect": [5, 14, 9, 17]},
+    {"layer": "top", "net": "GND", "rect": [8, 13, 13, 18]},
+    {"layer": "top", "net": "5V", "rect": [50, 28, 53, 30]},
+    {"layer": "top", "net": "5V", "rect": [46, 27, 51, 31]},
+    {"layer": "top", "net": "GND", "rect": [50, 21, 53, 25]},
+    {"layer": "top", "net": "GND", "rect": [46, 21, 51, 25]},
+    {"layer": "top", "net": "5V", "rect": [35, 8, 36, 9.4]},
+    {"layer": "top", "net": "5V", "path": [[35.5, 8.7], [38.5, 8.7]], "width": 1.2},
+    {"layer": "top", "net": "GND", "rect": [35, 5, 36, 6.4]},
+    {"layer": "top", "net": "GND", "path": [[35.5, 5.7], [38, 5.7]], "width": 1.2},
+    {"layer": "top", "net": "5V", "rect": [54, 6, 55.7, 7.7]},
+    {"layer": "top", "net": "5V", "path": [[54.85, 6.85], [50, 6.85]], "width": 0.8},
+    {"layer": "pwr", "net": "5V", "pour": true, "clear": 0.25, "rect": [1, 1, 59, 39]},
+    {"layer": "pwr", "net": "3V3", "pour": true, "clear": 0.4, "rect": [18, 10, 32, "island"]},
+    {"layer": ["top", "bot"], "net": "BUS1", "path": [[33, 12], [33, 38]], "width": 0.2},
+    {"layer": ["top", "bot"], "net": "BUS2", "path": [[20, 6], [30, 6]], "width": 0.2},
+    {"layer": "top", "net": "GND", "rect": [54, 3, 55.7, 4.7]},
+    {"layer": "top", "net": "GND", "path": [[54.85, 3.85], [51, 3.85]], "width": 0.8},
+    {"layer": "bot", "net": "GND", "pour": true, "clear": 0.25, "rect": [1, 1, 59, 39]}
+  ],
+  "vias": [
+    {"along": [[11, 23], [11, 29]], "pitch": 1.2, "drill": "drill", "pad": 0.6, "net": "5V"},
+    {"along": [[13, 23], [13, 29]], "pitch": 1.2, "drill": "drill", "pad": 0.6, "net": "5V"},
+    {"along": [[10, 14], [10, 17]], "pitch": 1, "drill": "drill", "pad": 0.6, "net": "GND"},
+    {"along": [[11.5, 14], [11.5, 17]], "pitch": 1, "drill": "drill", "pad": 0.6, "net": "GND"},
+    {"along": [[47, 28], [47, 30]], "pitch": 1, "drill": "drill", "pad": 0.6, "net": "5V"},
+    {"along": [[48.5, 28], [48.5, 30]], "pitch": 1, "drill": "drill", "pad": 0.6, "net": "5V"},
+    {"along": [[47, 22], [47, 24]], "pitch": 1, "drill": "drill", "pad": 0.6, "net": "GND"},
+    {"along": [[48.5, 22], [48.5, 24]], "pitch": 1, "drill": "drill", "pad": 0.6, "net": "GND"},
+    {"along": [[37.2, 8.7], [38.2, 8.7]], "pitch": 1, "drill": "drill", "pad": 0.6, "net": "5V"},
+    {"along": [[36.8, 5.7], [37.8, 5.7]], "pitch": 1, "drill": "drill", "pad": 0.6, "net": "GND"},
+    {"at": [51, 3.85], "drill": "drill", "pad": 0.6, "net": "GND"},
+    {"at": [50, 6.85], "drill": "drill", "pad": 0.6, "net": "5V"},
+    {"along": [[33, 12], [33, 38]], "pitch": 1, "drill": 0.2, "pad": 0.45, "net": "BUS1"},
+    {"along": [[20, 6], [30, 6]], "pitch": 0.8, "drill": 0.2, "pad": 0.45, "net": "BUS2"}
+  ],
+  "dc": {
+    "max_drop_mv": 40,
+    "terminals": [
+      {"name": "BUCK", "at": [7, 26], "return": [7, 15.5], "layer": "top", "v": 5},
+      {"name": "MOTOR", "at": [52, 29], "return": [52, 23], "layer": "top", "a": 5},
+      {"name": "CORE", "at": [35.5, 8.7], "return": [35.5, 5.7], "layer": "top", "a": 2.5},
+      {"name": "CONN", "at": [54.85, 6.85], "return": [54.85, 3.85], "layer": "top", "a": 1.5}
+    ]
+  }
+}

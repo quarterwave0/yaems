@@ -1,0 +1,25 @@
+{
+  "params": {"w50": 1.76, "w35": 2.98, "lh": 18.4, "lv": 18.8, "lead": 10},
+  "stackup": [
+    {"copper": "top", "t": 0.035, "rough_um": 1.0},
+    {"er": 3.55, "tand": 0.0027, "h": 0.813, "at_ghz": 10},
+    {"copper": "bot", "t": 0.035, "plane": true}
+  ],
+  "copper": [
+    {"layer": "top", "net": "RF", "path": [[0, "lv"], ["lh", "lv"]], "width": "w35"},
+    {"layer": "top", "net": "RF", "path": [[0, 0], ["lh", 0]], "width": "w35"},
+    {"layer": "top", "net": "RF", "path": [[0, 0], [0, "lv"]], "width": "w50"},
+    {"layer": "top", "net": "RF", "path": [["lh", 0], ["lh", "lv"]], "width": "w50"},
+    {"layer": "top", "net": "RF", "path": [["-lead", "lv"], [0, "lv"]], "width": "w50"},
+    {"layer": "top", "net": "RF", "path": [["-lead", 0], [0, 0]], "width": "w50"},
+    {"layer": "top", "net": "RF", "path": [["lh", "lv"], ["lh + 4", "lv"], ["lh + 9", "lv + 3.1"], ["lh + 14", "lv + 3.1"]], "width": "w50"},
+    {"layer": "top", "net": "RF", "path": [["lh", 0], ["lh + 4", 0], ["lh + 9", "-3.1"], ["lh + 14", "-3.1"]], "width": "w50"}
+  ],
+  "ports": [
+    {"id": 1, "at": ["-lead", "lv"], "layer": "top", "ref": "bot", "z0": 50},
+    {"id": 2, "at": ["lh + 14", "lv + 3.1"], "layer": "top", "ref": "bot", "z0": 50},
+    {"id": 3, "at": ["lh + 14", "-3.1"], "layer": "top", "ref": "bot", "z0": 50},
+    {"id": 4, "at": ["-lead", 0], "layer": "top", "ref": "bot", "z0": 50}
+  ],
+  "sweep": {"from_ghz": 1.8, "to_ghz": 3.1}
+}

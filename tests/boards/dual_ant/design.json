@@ -1,0 +1,46 @@
+{
+  "params": {
+    "W": 40, "H": 60, "edge": 0.3, "hc": 8, "yg": "H - hc",
+    "ha": 6.5, "wa": 1.0, "La": 16.5, "lt": 5.6, "xs": 17.5, "sf": 3.7, "wl": 0.8,
+    "ds": 20, "ws": 1.0,
+    "wf": 1.2, "gf": 0.35, "lf": 8,
+    "xf": "xs - sf", "ya": "yg + ha",
+    "vd": 0.3, "vp": 0.6, "ve": 0.9, "vf": 2.0
+  },
+  "stackup": [
+    {"er": 3.5, "tand": 0.025, "h": 0.02, "mask": true},
+    {"copper": "top", "t": 0.035, "rough_um": 1.5},
+    {"er": 4.4, "tand": 0.018, "h": 1.0, "at_ghz": 1},
+    {"copper": "bot", "t": 0.035, "rough_um": 1.5},
+    {"er": 3.5, "tand": 0.025, "h": 0.02, "mask": true}
+  ],
+  "copper": [
+    {"layer": "top", "net": "GND", "pour": true, "clear": "gf", "rect": ["edge", "edge", "W - edge", "yg"]},
+    {"layer": "bot", "net": "GND", "rect": ["edge", "edge", "W - edge", "yg"]},
+    {"layer": ["top", "bot"], "cut": true, "rect": ["W/2 - ws/2", "yg - ds", "W/2 + ws/2", "yg + 0.5"]},
+
+    {"layer": "top", "net": "ANT1", "path": [["xf", "yg - lf"], ["xf", "yg"]], "width": "wf"},
+    {"layer": "top", "net": "ANT1", "path": [["xf", "yg"], ["xf", "ya"]], "width": "wl"},
+    {"layer": "top", "net": "ANT1", "path": [["xs + wl/2", "ya"], ["xs - La", "ya"], ["xs - La", "ya - lt"]], "width": "wa"},
+    {"layer": "top", "net": "GND", "tie": true, "path": [["xs", "yg - 0.5"], ["xs", "ya"]], "width": "wl"},
+
+    {"layer": "top", "net": "ANT2", "path": [["W - xf", "yg - lf"], ["W - xf", "yg"]], "width": "wf"},
+    {"layer": "top", "net": "ANT2", "path": [["W - xf", "yg"], ["W - xf", "ya"]], "width": "wl"},
+    {"layer": "top", "net": "ANT2", "path": [["W - xs - wl/2", "ya"], ["W - xs + La", "ya"], ["W - xs + La", "ya - lt"]], "width": "wa"},
+    {"layer": "top", "net": "GND", "tie": true, "path": [["W - xs", "yg - 0.5"], ["W - xs", "ya"]], "width": "wl"}
+  ],
+  "vias": [
+    {"along": [["xs", "yg - ve"], ["xs", "yg - lf - 1"]], "pitch": 4.1, "drill": "vd", "pad": "vp", "net": "GND"},
+    {"along": [["W - xs", "yg - ve"], ["W - xs", "yg - lf - 1"]], "pitch": 4.1, "drill": "vd", "pad": "vp", "net": "GND"},
+    {"along": [["ve", "yg - ve"], ["xf - vf", "yg - ve"], ["xf - vf", "yg - lf - 1"]], "pitch": 5, "drill": "vd", "pad": "vp", "net": "GND"},
+    {"along": [["W - ve", "yg - ve"], ["W - xf + vf", "yg - ve"], ["W - xf + vf", "yg - lf - 1"]], "pitch": 5, "drill": "vd", "pad": "vp", "net": "GND"},
+    {"along": [["W/2 - ws/2 - 1", "yg - ds + 9"], ["W/2 - ws/2 - 1", "yg - ds"]], "pitch": 5, "drill": "vd", "pad": "vp", "net": "GND"},
+    {"along": [["W/2 + ws/2 + 1", "yg - ds + 9"], ["W/2 + ws/2 + 1", "yg - ds"]], "pitch": 5, "drill": "vd", "pad": "vp", "net": "GND"},
+    {"along": [["ve", 36], ["ve", "ve"], ["W - ve", "ve"], ["W - ve", 36]], "pitch": 12, "drill": "vd", "pad": "vp", "net": "GND"}
+  ],
+  "ports": [
+    {"id": 1, "at": ["xf", "yg - lf"], "layer": "top", "ref": "bot", "z0": 50},
+    {"id": 2, "at": ["W - xf", "yg - lf"], "layer": "top", "ref": "bot", "z0": 50}
+  ],
+  "sweep": {"from_ghz": 2.3, "to_ghz": 2.6}
+}

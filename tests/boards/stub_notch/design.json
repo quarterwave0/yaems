@@ -1,0 +1,21 @@
+{
+  "params": {"w50": 3.0, "wst": 1.6, "lst": 16.83, "xst": 12, "x1": 17, "dx": 4, "dy": 3, "xe": 34, "ytip": "w50/2 + lst"},
+  "stackup": [
+    {"er": 3.5, "tand": 0.025, "h": 0.02, "mask": true},
+    {"copper": "top", "t": 0.035, "rough_um": 2},
+    {"er": 4.3, "tand": 0.02, "h": 1.6, "at_ghz": 1},
+    {"copper": "bot", "t": 0.035, "plane": true},
+    {"er": 3.5, "tand": 0.025, "h": 0.02, "mask": true}
+  ],
+  "copper": [
+    {"layer": "top", "net": "RX", "path": [[0, 0], ["x1", 0], ["x1 + dx", "-dy"], ["xe", "-dy"]], "width": "w50"},
+    {"layer": "top", "net": "RX", "path": [["xst", 0], ["xst", "ytip"]], "width": "wst"},
+    {"layer": "top", "net": "TUNE1", "rect": ["xst - wst/2", "ytip + 0.3", "xst + wst/2", "ytip + 0.8"]},
+    {"layer": "top", "net": "TUNE2", "rect": ["xst - wst/2", "ytip + 1.1", "xst + wst/2", "ytip + 1.6"]}
+  ],
+  "ports": [
+    {"id": 1, "at": [0, 0], "layer": "top", "ref": "bot", "z0": 50},
+    {"id": 2, "at": ["xe", "-dy"], "layer": "top", "ref": "bot", "z0": 50}
+  ],
+  "sweep": {"from_ghz": 0.5, "to_ghz": 4}
+}

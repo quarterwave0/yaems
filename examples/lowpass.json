@@ -1,0 +1,40 @@
+{
+  "params": {"w": 0.42, "c1": 1.5, "l1": 3.3, "c2": 2.7},
+  "stackup": [
+    {"copper": "top"},
+    {"er": 4.3, "tand": 0.02, "h": 0.21},
+    {"copper": "gnd", "plane": true}
+  ],
+  "copper": [
+    {"layer": "top", "net": "IN", "path": [[-6, 0], [-2.4, 0]], "width": "w"},
+    {"layer": "top", "net": "IN", "rect": [-2.4, -0.3, -1.8, 0.3]},
+    {"layer": "top", "net": "MID", "rect": [-1.2, -0.3, 1.2, 0.3]},
+    {"layer": "top", "net": "OUT", "rect": [1.8, -0.3, 2.4, 0.3]},
+    {"layer": "top", "net": "OUT", "path": [[2.4, 0], [6, 0]], "width": "w"},
+    {"layer": "top", "net": "GND", "rect": [-2.4, -1.5, -1.8, -0.9]},
+    {"layer": "top", "net": "GND", "rect": [-0.3, -1.5, 0.3, -0.9]},
+    {"layer": "top", "net": "GND", "rect": [1.8, -1.5, 2.4, -0.9]}
+  ],
+  "vias": [
+    {"at": [-2.1, -1.7], "drill": 0.3, "net": "GND"},
+    {"at": [0, -1.7], "drill": 0.3, "net": "GND"},
+    {"at": [2.1, -1.7], "drill": 0.3, "net": "GND"}
+  ],
+  "parts": [
+    {"name": "L1", "layer": "top", "from": [-1.8, 0], "to": [-1.2, 0], "l_nh": "l1", "q": 40},
+    {"name": "L2", "layer": "top", "from": [1.2, 0], "to": [1.8, 0], "l_nh": "l1", "q": 40},
+    {"name": "C1", "layer": "top", "from": [-2.1, -0.3], "to": [-2.1, -0.9], "c_pf": "c1"},
+    {"name": "C2", "layer": "top", "from": [0, -0.3], "to": [0, -0.9], "c_pf": "c2"},
+    {"name": "C3", "layer": "top", "from": [2.1, -0.3], "to": [2.1, -0.9], "c_pf": "c1"}
+  ],
+  "ports": [
+    {"id": 1, "at": [-6, 0], "layer": "top", "ref": "gnd"},
+    {"id": 2, "at": [6, 0], "layer": "top", "ref": "gnd"}
+  ],
+  "sweep": {"from_ghz": 0.1, "to_ghz": 6},
+  "goals": [
+    {"s": "S21", "to_ghz": 2, "min_db": -1.5},
+    {"s": "S11", "to_ghz": 2, "max_db": -12},
+    {"s": "S21", "from_ghz": 4.8, "max_db": -30}
+  ]
+}

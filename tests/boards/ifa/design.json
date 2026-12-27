@@ -1,0 +1,33 @@
+{
+  "params": {"bw": 30, "bh": 50, "yg": 42.5, "h": 6.0, "xs": 2.5, "df": 4.0, "xf": "xs + df", "arm": 19.5, "wa": 1.0, "wf": 0.8, "gap": 0.2, "yp": 26, "ya": "yg + h", "gx": "wf/2 + gap"},
+  "stackup": [
+    {"er": 3.5, "tand": 0.025, "h": 0.02, "mask": true},
+    {"copper": "top", "t": 0.035, "rough_um": 2},
+    {"er": 4.4, "tand": 0.02, "h": 1.0, "at_ghz": 1},
+    {"copper": "bot", "t": 0.035},
+    {"er": 3.5, "tand": 0.025, "h": 0.02, "mask": true}
+  ],
+  "copper": [
+    {"layer": "bot", "net": "GND", "rect": [0, 0, "bw", "yg"]},
+    {"layer": "top", "net": "GND", "rect": [0, 0, "xf - gx", "yg"]},
+    {"layer": "top", "net": "GND", "rect": ["xf + gx", 0, "bw", "yg"]},
+    {"layer": "top", "net": "GND", "rect": ["xf - gx - 0.5", 0, "xf + gx + 0.5", "yp"]},
+    {"layer": "top", "net": "GND", "path": [["xs", "yg - 1"], ["xs", "ya"], ["xs + arm", "ya"]], "width": "wa"},
+    {"layer": "top", "net": "GND", "path": [["xf", "yp + 0.3"], ["xf", "ya"]], "width": "wf"},
+    {"layer": "bot", "cut": true, "rect": [17, 12, 17.6, 27]},
+    {"layer": "bot", "cut": true, "poly": [[17.6, 27], [17.6, 26.3], [23.4, 29.8], [23.1, 30.4]]}
+  ],
+  "vias": [
+    {"at": ["xs", "yg - 0.8"], "drill": 0.3, "pad": 0.6, "net": "GND"},
+    {"along": [["xf - gx - 0.6", "yp"], ["xf - gx - 0.6", "yg - 0.8"]], "pitch": 2.5, "drill": 0.3, "pad": 0.6, "net": "GND"},
+    {"along": [["xf + gx + 0.6", "yp"], ["xf + gx + 0.6", "yg - 0.8"]], "pitch": 2.5, "drill": 0.3, "pad": 0.6, "net": "GND"},
+    {"along": [["xf + gx + 3.6", "yg - 0.8"], ["bw - 0.9", "yg - 0.8"]], "pitch": 2.5, "drill": 0.3, "pad": 0.6, "net": "GND"},
+    {"along": [[1, 1], [29, 1]], "pitch": 7, "drill": 0.3, "pad": 0.6, "net": "GND"},
+    {"along": [[29, 8], [29, 36]], "pitch": 7, "drill": 0.3, "pad": 0.6, "net": "GND"},
+    {"along": [[1, 8], [1, 36]], "pitch": 7, "drill": 0.3, "pad": 0.6, "net": "GND"}
+  ],
+  "ports": [
+    {"id": 1, "at": ["xf", "yp + 0.3"], "layer": "top", "ref": "bot", "z0": 50}
+  ],
+  "sweep": {"from_ghz": 1.8, "to_ghz": 3.2}
+}

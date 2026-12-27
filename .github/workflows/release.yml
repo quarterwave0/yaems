@@ -1,0 +1,105 @@
+# Tests and builds for every platform. Started by hand it only keeps the files for a few days;
+# a pushed tag such as v0.1.0 also makes a release of them.
+name: release
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, name: linux-x64}
+          - {os: windows-latest, target: x86_64-pc-windows-msvc, name: windows-x64}
+          - {os: macos-latest, target: aarch64-apple-darwin, name: macos-arm64}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup show && rustup target add ${{ matrix.target }}
+      # macOS is where it is developed, and its minutes cost ten times as much.
+      - name: Test
+        if: runner.os != 'macOS'
+        run: cargo test --release --locked
+        env: {CARGO_PROFILE_RELEASE_LTO: "off", CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16", CARGO_TARGET_DIR: target/test}
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Try it
+        run: |
+          bin=target/${{ matrix.target }}/release/yaems
+          $bin simulate examples/patch.json
+          $bin dc examples/rail.json
+          ${{ runner.os == 'Windows' && 'python' || 'python3' }} tests/kicad/test.py $bin
+          ${{ runner.os == 'Windows' && 'python' || 'python3' }} tests/kicad/odd.py $bin
+      - name: Pack
+        run: |
+          # Laid out as in the repository, so that the paths in the README and docs hold.
+          mkdir -p yaems-${{ matrix.name }}/{docs/img,importers}
+          cp target/${{ matrix.target }}/release/yaems* README.md LICENSE yaems-${{ matrix.name }}/
+          cp docs/FORMAT.md docs/GUIDE.md docs/USING.md yaems-${{ matrix.name }}/docs/
+          cp docs/img/* yaems-${{ matrix.name }}/docs/img/
+          cp importers/kicad.py yaems-${{ matrix.name }}/importers/
+          rm -f yaems-${{ matrix.name }}/*.{d,pdb}
+          ${{ runner.os == 'Windows' && 'python' || 'python3' }} .github/notices.py ${{ matrix.target }} > yaems-${{ matrix.name }}/THIRD_PARTY.txt
+          cp -r examples yaems-${{ matrix.name }}/
+          ${{ runner.os == 'Windows' && '7z a yaems-windows-x64.zip yaems-windows-x64' || format('tar czf yaems-{0}.tar.gz yaems-{0}', matrix.name) }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: yaems-${{ matrix.name }}
+          path: yaems-${{ matrix.name }}.*
+          retention-days: 7
+          if-no-files-found: error
+  # The ways in for agents, see packaging/README.md. Installed here as people would, without publishing.
+  packages:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-22.04, own: linux-x64}
+          - {os: windows-latest, own: win32-x64}
+          - {os: macos-latest, own: darwin-arm64}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with: {node-version: 22}
+      - uses: actions/download-artifact@v8
+        with: {merge-multiple: true, path: archives, pattern: "yaems-*"}
+      - run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} packaging/pack.py archives packages
+      - name: Install and try it
+        run: |
+          mkdir try && cd try
+          npm install --offline --no-audit --no-fund ../packages/npm/yaems-0*.tgz ../packages/npm/yaems-${{ matrix.own }}-*.tgz
+          npx --no -- yaems simulate ../examples/patch.json
+          echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}' | npx --no -- yaems mcp | grep -q serverInfo
+      - uses: actions/upload-artifact@v7
+        if: runner.os == 'Linux'
+        with:
+          name: packages
+          path: packages
+          retention-days: 7
+          if-no-files-found: error
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with: {merge-multiple: true, pattern: "yaems-*"}
+      - run: |
+          sha256sum yaems-* > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --prerelease --generate-notes yaems-* SHA256SUMS
+        env: {GH_TOKEN: "${{ github.token }}"}

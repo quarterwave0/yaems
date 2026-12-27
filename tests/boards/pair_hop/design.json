@@ -1,0 +1,33 @@
+{
+  "params": {"w": 0.15, "s": 0.2, "p": "w + s", "k": "0.207107*p", "via_drill": 0.25, "via_pad": 0.45, "via_pitch": 0.8, "via_clear": 0.25, "gnd_via": 0.8, "fan": "(via_pitch - p)/2", "xa": 8, "d": 1.5, "xc": "xa + d", "yv": 6, "yb": 9, "ye": "yb + d", "xe": 20},
+  "stackup": [
+    {"er": 3.5, "tand": 0.025, "h": 0.02, "mask": true},
+    {"copper": "top", "t": 0.035, "rough_um": 1.5},
+    {"er": 4.2, "tand": 0.018, "h": 0.12, "at_ghz": 1},
+    {"copper": "gnd1", "t": 0.0175, "plane": true, "net": "GND"},
+    {"er": 4.5, "tand": 0.018, "h": 1.2, "at_ghz": 1},
+    {"copper": "gnd2", "t": 0.0175, "plane": true, "net": "GND"},
+    {"er": 4.2, "tand": 0.018, "h": 0.12, "at_ghz": 1},
+    {"copper": "bot", "t": 0.035, "rough_um": 1.5},
+    {"er": 3.5, "tand": 0.025, "h": 0.02, "mask": true}
+  ],
+  "copper": [
+    {"layer": "top", "net": "DP", "path": [[0, "p/2"], ["xa - k", "p/2"], ["xc - p/2", "d + k"], ["xc - p/2", "yv - fan"], ["xc - via_pitch/2", "yv"]], "width": "w"},
+    {"layer": "top", "net": "DN", "path": [[0, "-p/2"], ["xa + k", "-p/2"], ["xc + p/2", "d - k"], ["xc + p/2", "yv - fan"], ["xc + via_pitch/2", "yv"]], "width": "w"},
+    {"layer": "bot", "net": "DP", "path": [["xc - via_pitch/2", "yv"], ["xc - p/2", "yv + fan"], ["xc - p/2", "yb + k"], ["xc + d - k", "ye + p/2"], ["xe", "ye + p/2"]], "width": "w"},
+    {"layer": "bot", "net": "DN", "path": [["xc + via_pitch/2", "yv"], ["xc + p/2", "yv + fan"], ["xc + p/2", "yb - k"], ["xc + d + k", "ye - p/2"], ["xe", "ye - p/2"]], "width": "w"}
+  ],
+  "vias": [
+    {"at": ["xc - via_pitch/2", "yv"], "drill": "via_drill", "pad": "via_pad", "clear": "via_clear", "net": "DP"},
+    {"at": ["xc + via_pitch/2", "yv"], "drill": "via_drill", "pad": "via_pad", "clear": "via_clear", "net": "DN"},
+    {"at": ["xc - via_pitch/2 - gnd_via", "yv"], "drill": 0.25, "pad": 0.45, "net": "GND"},
+    {"at": ["xc + via_pitch/2 + gnd_via", "yv"], "drill": 0.25, "pad": 0.45, "net": "GND"}
+  ],
+  "ports": [
+    {"id": 1, "at": [0, "p/2"], "layer": "top", "ref": "gnd1", "z0": 50},
+    {"id": 2, "at": [0, "-p/2"], "layer": "top", "ref": "gnd1", "z0": 50},
+    {"id": 3, "at": ["xe", "ye + p/2"], "layer": "bot", "ref": "gnd2", "z0": 50},
+    {"id": 4, "at": ["xe", "ye - p/2"], "layer": "bot", "ref": "gnd2", "z0": 50}
+  ],
+  "sweep": {"from_ghz": 0.1, "to_ghz": 9}
+}
