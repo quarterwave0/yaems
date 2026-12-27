@@ -92,14 +92,17 @@ jobs:
           if-no-files-found: error
   release:
     if: startsWith(github.ref, 'refs/tags/')
-    needs: build
+    needs: packages
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v8
         with: {merge-multiple: true, pattern: "yaems-*"}
+      - uses: actions/download-artifact@v8
+        with: {name: packages, path: packages}
       - run: |
+          mv packages/*.mcpb .
           sha256sum yaems-* > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --prerelease --generate-notes yaems-* SHA256SUMS
         env: {GH_TOKEN: "${{ github.token }}"}
@@ -110,7 +113,7 @@ jobs:
     needs: [packages, release]
     runs-on: ubuntu-latest
     environment: npm
-    timeout-minutes: 15
+    timeout-minutes: 40
     permissions:
       id-token: write
     steps:
@@ -118,6 +121,11 @@ jobs:
         with: {node-version: 24, registry-url: "https://registry.npmjs.org"}
       - uses: actions/download-artifact@v8
         with: {name: packages, path: packages}
-      # The three with the program first, as yaems needs them.
+      # The three with the program first. npm can hold a new version back for some minutes, and whoever
+      # installs the main one before they are there gets it without the program.
       - run: |
-          for f in packages/npm/yaems-{darwin,linux,win32}-*.tgz packages/npm/remdemango-yaems-*.tgz; do npm publish "./$f"; done
+          for f in packages/npm/yaems-{darwin,linux,win32}-*.tgz; do npm publish "./$f"; done
+          for p in yaems-darwin-arm64 yaems-linux-x64 yaems-win32-x64; do
+            until curl -sf "https://registry.npmjs.org/$p/${GITHUB_REF_NAME#v}" > /dev/null; do sleep 10; done
+          done
+          npm publish ./packages/npm/remdemango-yaems-*.tgz

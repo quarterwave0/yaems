@@ -16,11 +16,10 @@ To try the plugin before anything is public: `claude --plugin-dir packaging/plug
 Each step is final in its own way (npm never lets a version be used twice), so none runs by itself.
 
 1. The version in `Cargo.toml`; `pack.py` stops if the other files name another.
-2. Make the repository public and push the tag, which makes the release with its archives.
+2. Make the repository public and push the tag, which makes the release with its archives and `.mcpb` files.
 3. `npm publish` for each file in `npm/`, the three for the systems first and `remdemango-yaems` last. Needs an npm account with two-factor login. Run it on files outside your home folder, as npm shows their full path to everyone. A new package can take some minutes to appear. The main one has a scope because npm refuses `yaems` as too similar to `yaml` and `yargs`.
-4. Attach the `.mcpb` files to the release.
-5. `mcp-publisher login github`, then `mcp-publisher publish packaging/server.json`. It checks `mcpName` in the npm package.
+4. `mcp-publisher login github`, then `mcp-publisher publish packaging/server.json`. It checks `mcpName` in the npm package.
 
 ## Later versions
 
-The `npm` job of the `release` workflow publishes them after a maintainer approves it on GitHub. Before the first time, open the settings of each of the four packages on npmjs.com and name this repository, the workflow `release.yml` and the environment `npm` as trusted publisher. npm drops that again if nothing is published within two days, so do it when a version is ready. Then raise the version, push the tag and approve.
+The `npm` job of the `release` workflow publishes them after a maintainer approves it on GitHub. Before the first time, run `npm trust github PACKAGE --file release.yml --repo quarterwave0/yaems --env npm --allow-publish` for each of the four packages. npm drops that again if nothing is published within two days, so do it when a version is ready. Then raise the version, push the tag and approve.
