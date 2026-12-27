@@ -20,3 +20,7 @@ Each step is final in its own way (npm never lets a version be used twice), so n
 3. `npm publish` for each file in `npm/`, the three for the systems first and `yaems` last. Needs an npm account with two-factor login.
 4. Attach the `.mcpb` files to the release.
 5. `mcp-publisher login github`, then `mcp-publisher publish packaging/server.json`. It checks `mcpName` in the npm package.
+
+## Later versions
+
+The `npm` job of the `release` workflow publishes them after a maintainer approves it on GitHub. Before the first time, open the settings of each of the four packages on npmjs.com and name this repository, the workflow `release.yml` and the environment `npm` as trusted publisher. npm drops that again if nothing is published within two days, so do it when a version is ready. Then raise the version, push the tag and approve.
