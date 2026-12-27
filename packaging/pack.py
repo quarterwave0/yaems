@@ -3,7 +3,7 @@
 
   packaging/pack.py ARCHIVES OUT     ARCHIVES: folder with yaems-macos-arm64.tar.gz and so on, or any part of them
 
-OUT gets npm/*.tgz (one package for each system and `yaems`, which picks among them), and *.mcpb for Claude
+OUT gets npm/*.tgz (one package for each system and `@remdemango/yaems`, which picks among them), and *.mcpb for Claude
 Desktop. The version comes from Cargo.toml; Cargo.toml, the plugin and server.json must agree on it.
 """
 import json, os, pathlib, re, shutil, subprocess, sys, tarfile, tempfile, zipfile
@@ -97,7 +97,7 @@ def main():
         shutil.copy2(HERE / "npm/yaems.js", tmp)
         for f in ("README.md", "LICENSE"):
             shutil.copy2(ROOT / f, tmp)
-        write(tmp / "package.json", {"name": "yaems", **common(v), "description": ABOUT, "mcpName": "io.github.quarterwave0/yaems", "bin": {"yaems": "yaems.js"}, "files": ["yaems.js"], "engines": {"node": ">=18"}, "keywords": ["mcp", "rf", "pcb", "electromagnetics", "antenna", "s-parameters"], "optionalDependencies": {f"yaems-{s}-{c}": v for s, c, _ in SYSTEMS.values()}})
+        write(tmp / "package.json", {"name": "@remdemango/yaems", "publishConfig": {"access": "public"}, **common(v), "description": ABOUT, "mcpName": "io.github.quarterwave0/yaems", "bin": {"yaems": "yaems.js"}, "files": ["yaems.js"], "engines": {"node": ">=18"}, "keywords": ["mcp", "rf", "pcb", "electromagnetics", "antenna", "s-parameters"], "optionalDependencies": {f"yaems-{s}-{c}": v for s, c, _ in SYSTEMS.values()}})
         npm(tmp, out / "npm")
     print(f"{v}: " + ", ".join(sorted(str(p.relative_to(out)) for p in out.rglob("*.*") if p.is_file())))
 

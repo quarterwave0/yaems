@@ -1,5 +1,5 @@
 {
   "mcpServers": {
-    "yaems": {"command": "npx", "args": ["-y", "yaems@0.1.0", "mcp"]}
+    "yaems": {"command": "npx", "args": ["-y", "@remdemango/yaems@0.1.0", "mcp"]}
   }
 }

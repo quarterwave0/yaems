@@ -80,7 +80,7 @@ jobs:
       - name: Install and try it
         run: |
           mkdir try && cd try
-          npm install --offline --no-audit --no-fund ../packages/npm/yaems-0*.tgz ../packages/npm/yaems-${{ matrix.own }}-*.tgz
+          npm install --offline --no-audit --no-fund ../packages/npm/remdemango-yaems-*.tgz ../packages/npm/yaems-${{ matrix.own }}-*.tgz
           npx --no -- yaems simulate ../examples/patch.json
           echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}' | npx --no -- yaems mcp | grep -q serverInfo
       - uses: actions/upload-artifact@v7
@@ -120,4 +120,4 @@ jobs:
         with: {name: packages, path: packages}
       # The three with the program first, as yaems needs them.
       - run: |
-          for f in packages/npm/yaems-{darwin,linux,win32}-*.tgz packages/npm/yaems-[0-9]*.tgz; do npm publish "./$f"; done
+          for f in packages/npm/yaems-{darwin,linux,win32}-*.tgz packages/npm/remdemango-yaems-*.tgz; do npm publish "./$f"; done
