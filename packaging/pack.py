@@ -47,7 +47,7 @@ def bundle(full, out, name, system, program, v):
     """For Claude Desktop, a zip with a manifest. It has no field for the processor, so there is one for each system."""
     run = "${__dirname}/server/" + program
     manifest = {
-        "manifest_version": "0.3", "name": "yaems", "display_name": "YAEMS", "version": v, "description": ABOUT, "author": {"name": "The YAEMS authors"}, "license": "MIT",
+        "manifest_version": "0.3", "name": "yaems", "display_name": "YAEMS", "version": v, "description": ABOUT, "author": {"name": "remd"}, "license": "MIT",
         "repository": {"type": "git", "url": f"{REPO}.git"},
         "server": {"type": "binary", "entry_point": f"server/{program}", "mcp_config": {"command": run, "args": ["mcp"], "env": {}}},
         "tools": [{"name": t["name"], "description": t["description"].split(". ")[0]} for t in json.loads((ROOT / "schema/tools.json").read_text())],
