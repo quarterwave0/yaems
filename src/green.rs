@@ -84,6 +84,9 @@ const MAX_IMAGES: usize = 10;
 pub struct Green {
     pub levels: Vec<Level>,
     grid: Grid,
+    /// For each level pair either way round: where its table is, and height differences of its images.
+    slots: Vec<usize>,
+    heights: Vec<Vec<f64>>,
     /// For each level pair (observation, source): images and table of (Phi, vector) rests.
     pairs: Vec<Option<PairTable>>,
 }
@@ -341,6 +344,7 @@ impl Image {
         (z - self.flip * zs - self.shift).abs()
     }
 
+    #[cfg(test)]
     pub fn eval(&self, rho: f64, z: f64, zs: f64, kind: Pair) -> [c64; 2] {
         let d = self.d(z, zs);
         let r = rho.hypot(d);
@@ -370,6 +374,29 @@ const GL: [(f64, f64); 8] = [
 fn gauss(a: f64, b: f64) -> impl Iterator<Item = (f64, f64)> {
     let (c, h) = (0.5 * (a + b), 0.5 * (b - a));
     GL.iter().flat_map(move |&(x, w)| [(c - h * x, w * h), (c + h * x, w * h)])
+}
+
+/// Natural logarithm of ordinary positive numbers, as good as that of the system but in a form for vectors.
+#[allow(clippy::excessive_precision)]
+#[inline(always)]
+pub fn ln<const FMA: bool, const N: usize>(x: [f64; N]) -> [f64; N] {
+    // Series of 2 atanh(s) after fdlibm, with x = 2^k m and m within a factor of sqrt 2 of one.
+    const L: [f64; 7] = [6.666666666666735130e-01, 3.999999999940941908e-01, 2.857142874366239149e-01, 2.222219843214978396e-01, 1.818357216161805012e-01, 1.531383769920937332e-01, 1.479819860511658591e-01];
+    let ma = |a: f64, b: f64, c: f64| if FMA { a.mul_add(b, c) } else { a * b + c };
+    let mut out = [0.0; N];
+    for i in 0..N {
+        let b = x[i].to_bits() + (0x3ff0_0000_0000_0000 - 0x3fe6_a09e_667f_3bcd);
+        // The exponent as a number, by way of the lowest bits of a large one.
+        let k = f64::from_bits((b >> 52) | 0x4330_0000_0000_0000) - (4503599627370496.0 + 1023.0);
+        let m = f64::from_bits((b & 0x000f_ffff_ffff_ffff) + 0x3fe6_a09e_667f_3bcd);
+        let f = m - 1.0;
+        let s = f / (2.0 + f);
+        let z = s * s;
+        let r = z * ma(z, ma(z, ma(z, ma(z, ma(z, ma(z, L[6], L[5]), L[4]), L[3]), L[2]), L[1]), L[0]);
+        let h = 0.5 * f * f;
+        out[i] = ma(k, 6.93147180369123816490e-01, f - (h - ma(s, h + r, k * 1.90821492927058770002e-10)));
+    }
+    out
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -551,7 +578,9 @@ impl Green {
         for (k, (p, _, images)) in wanted.into_iter().enumerate() {
             pairs[p] = Some(PairTable { images, rest: rows.iter().map(|r| r[k]).collect() });
         }
-        Self { levels: levels.to_vec(), grid, pairs }
+        let slots = (0..n * n).map(|p| if pairs[p].is_some() { p } else { p % n * n + p / n }).collect();
+        let heights = pairs.iter().enumerate().map(|(p, t)| t.iter().flat_map(|t| &t.images).map(|i| i.d(levels[p / n].z, levels[p % n].z)).collect()).collect();
+        Self { levels: levels.to_vec(), grid, slots, heights, pairs }
     }
 
     fn pair(&self, obs: usize, src: usize) -> (&PairTable, Pair) {
@@ -571,6 +600,7 @@ impl Green {
         &self.pair(obs, src).0.images
     }
 
+    #[cfg(test)]
     /// Smooth part of (Phi, vector) at horizontal distance `rho`.
     pub fn rest(&self, obs: usize, src: usize, rho: f64) -> [c64; 2] {
         let t = &self.pair(obs, src).0.rest;
@@ -588,6 +618,70 @@ impl Green {
         out
     }
 
+    /// Name of the table for two levels in either order, for `kernels`.
+    pub fn slot(&self, a: usize, b: usize) -> usize {
+        self.slots[a * self.levels.len() + b]
+    }
+
+    /// As `eval` or, without `IMAGES`, `rest` for many squared distances: real and imaginary part of
+    /// Phi, then of the vector.
+    pub fn kernels<const IMAGES: bool>(&self, slot: usize, r2: &[f64], out: &mut [[f64; 4]]) {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+            #[target_feature(enable = "avx2,fma")]
+            unsafe fn wide<const IMAGES: bool>(g: &Green, slot: usize, r2: &[f64], out: &mut [[f64; 4]]) {
+                g.look_up::<true, IMAGES>(slot, r2, out)
+            }
+            // SAFETY: just checked.
+            return unsafe { wide::<IMAGES>(self, slot, r2, out) };
+        }
+        self.look_up::<{ cfg!(target_arch = "aarch64") }, IMAGES>(slot, r2, out)
+    }
+
+    /// FMA: whether the processor has fused multiply-add, which is slow without.
+    #[inline(always)]
+    fn look_up<const FMA: bool, const IMAGES: bool>(&self, slot: usize, r2: &[f64], out: &mut [[f64; 4]]) {
+        const N: usize = 8;
+        let ma = |a: f64, b: f64, c: f64| if FMA { a.mul_add(b, c) } else { a * b + c };
+        let t = self.pairs[slot].as_ref().unwrap();
+        let mixed = self.levels[slot / self.levels.len()].vertical && !self.levels[slot % self.levels.len()].vertical;
+        let (scale, step, last) = (1.0 / self.grid.r0, 1.0 / self.grid.step, (self.grid.n - 3) as f64);
+        assert!(r2.len() == out.len() && t.rest.len() == self.grid.n && self.grid.n >= 4);
+        for (r2, out) in r2.chunks(N).zip(out.chunks_mut(N)) {
+            let q: [f64; N] = std::array::from_fn(|i| if i < r2.len() { r2[i] } else { r2[0] });
+            let rho = q.map(f64::sqrt);
+            let x = ln::<FMA, N>(rho.map(|r| ma(r, scale, 1.0)));
+            let x: [f64; N] = std::array::from_fn(|i| ma(x[i], self.grid.per_log, rho[i] * step));
+            let at: [f64; N] = x.map(|x| x.max(1.0).min(last));
+            let at: [i32; N] = at.map(|x| x as i32);
+            let u: [f64; N] = std::array::from_fn(|i| x[i] - f64::from(at[i]));
+            // Four-point Lagrange.
+            let c0: [f64; N] = u.map(|u| -u * (u - 1.0) * (u - 2.0) * (1.0 / 6.0));
+            let c1: [f64; N] = u.map(|u| (u * u - 1.0) * (u - 2.0) * 0.5);
+            let c2: [f64; N] = u.map(|u| -u * (u + 1.0) * (u - 2.0) * 0.5);
+            let c3: [f64; N] = u.map(|u| u * (u * u - 1.0) * (1.0 / 6.0));
+            let mut sum = [[0.0; N]; 4];
+            for (im, d) in t.images.iter().zip(&self.heights[slot]).filter(|_| IMAGES) {
+                let r: [f64; N] = q.map(|q| ma(*d, *d, q).sqrt());
+                let g: [f64; N] = r.map(|r| 1.0 / (4.0 * PI) / r);
+                let v: [f64; N] = if mixed { std::array::from_fn(|i| -2.0 * g[i] * rho[i] / (r[i] + d)) } else { g };
+                for i in 0..N {
+                    sum[0][i] = ma(im.phi.re, g[i], sum[0][i]);
+                    sum[1][i] = ma(im.phi.im, g[i], sum[1][i]);
+                    sum[2][i] = ma(im.vec.re, v[i], sum[2][i]);
+                    sum[3][i] = ma(im.vec.im, v[i], sum[3][i]);
+                }
+            }
+            for (i, o) in out.iter_mut().enumerate() {
+                let near = &t.rest[at[i] as usize - 1..at[i] as usize + 3];
+                let v = |k: usize| [near[k][0].re, near[k][0].im, near[k][1].re, near[k][1].im];
+                let (v0, v1, v2, v3) = (v(0), v(1), v(2), v(3));
+                *o = std::array::from_fn(|k| ma(v0[k], c0[i], ma(v1[k], c1[i], ma(v2[k], c2[i], ma(v3[k], c3[i], sum[k][i])))));
+            }
+        }
+    }
+
+    #[cfg(test)]
     /// Full (Phi, vector) kernels.
     pub fn eval(&self, obs: usize, src: usize, rho: f64) -> [c64; 2] {
         let kind = self.pair(obs, src).1;

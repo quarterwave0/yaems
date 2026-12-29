@@ -4,8 +4,10 @@
 //! The matrix product there takes real numbers only. An update C -= A B^T of interleaved complex
 //! numbers is one of real matrices: with rows of C^T as (re, im) pairs, C^T -= B' A', where B' has
 //! (re, im) of B side by side and A' has two rows for each column of A, (re, im) and (-im, re).
-use crate::gpu::{Device, Work};
-use faer::{MatMut, c32};
+use crate::gpu::{Device, Factor};
+use crate::product::Scaled;
+use faer::reborrow::IntoConst;
+use faer::{MatMut, Par, c32};
 use rayon::prelude::*;
 use std::collections::VecDeque;
 use std::ffi::{CStr, c_char, c_int, c_void};
@@ -129,16 +131,9 @@ impl Metal {
     }
 }
 
-impl Device for Metal {
-    fn least(&self) -> usize {
-        2500
-    }
-
-    fn rest(&self) {
-        self.spare.lock().unwrap().clear();
-    }
-
-    fn begin(&self, n: usize, width: usize) -> Option<Box<dyn Work + '_>> {
+impl Metal {
+    /// Room for an n x n matrix to be factored in panels of `width`. None if there is not enough.
+    fn begin(&self, n: usize, width: usize) -> Option<Job<'_>> {
         // Columns start on cache lines of their own, so that both sides can work next to each other.
         let step = n.next_multiple_of(16);
         let mut need = vec![step * n * 8];
@@ -148,7 +143,61 @@ impl Device for Metal {
         }
         let mut b: Vec<Buffer> = need.into_iter().map(|b| self.buffer(b)).collect::<Option<_>>()?;
         let panels = b.split_off(1);
-        Some(Box::new(Job { metal: self, n, step, matrix: b.pop(), panels, turn: 0, panel: 0..0, open: None, sent: VecDeque::new(), good: true }))
+        Some(Job { metal: self, n, step, matrix: b.pop(), panels, turn: 0, panel: 0..0, open: None, sent: VecDeque::new(), good: true })
+    }
+}
+
+impl Device for Metal {
+    fn suits(&self, unknowns: usize) -> bool {
+        unknowns >= 1800
+    }
+
+    fn rest(&self) {
+        self.spare.lock().unwrap().clear();
+    }
+
+    /// The processor does the narrow panels, the device the products, which are nearly all of the work.
+    fn factor<'a>(&'a self, a: &Scaled, par: Par) -> Option<Box<dyn Factor + 'a>> {
+        let n = a.d.len();
+        let width = if n < 6000 { 256 } else { 512 };
+        let mut w = self.begin(n, width)?;
+        crate::solve::par_columns(w.host(), |j, col| {
+            for (x, z) in col[j..].iter_mut().zip(a.below(j)) {
+                *x = c32::new(z.re as f32, z.im as f32);
+            }
+        });
+        let mut at = 0;
+        while at < n {
+            let end = (at + width).min(n);
+            {
+                let all = w.host();
+                crate::solve::panel(all.submatrix_mut(at, at, n - at, end - at), par);
+            }
+            if end < n {
+                w.panel(at..end);
+                // The next panel first, so that work on it can go on beside the rest.
+                let next = (end + width).min(n);
+                w.update(end..next);
+                w.submit();
+                // Strips waste some work above the diagonal, but too many of them are slow.
+                let strip = ((n - next) / 10).max(width).next_multiple_of(64);
+                let mut from = next;
+                while from < n {
+                    let to = if n - from < 2 * strip { n } else { from + strip };
+                    w.update(from..to);
+                    from = to;
+                }
+                // Nothing is left to go on beside once the next panel is the last.
+                if next < n {
+                    w.submit();
+                }
+                if !w.wait(usize::from(next < n)) {
+                    return None;
+                }
+            }
+            at = end;
+        }
+        w.wait(0).then(|| Box::new(w) as Box<dyn Factor>)
     }
 }
 
@@ -180,13 +229,15 @@ unsafe fn view(b: &Buffer, at: usize, rows: usize, columns: usize, step: usize) 
     }
 }
 
-impl Work for Job<'_> {
+impl Job<'_> {
+    /// The matrix. Columns with a pending update must be left alone until waited for.
     fn host(&mut self) -> MatMut<'_, c32> {
-        // SAFETY: the buffer holds n columns of `step`, zeroed or written before. `gpu::factor`
+        // SAFETY: the buffer holds n columns of `step`, zeroed or written before. `factor`
         // stays out of columns that the device is at work on.
         unsafe { MatMut::from_raw_parts_mut(self.matrix.as_ref().unwrap().at.cast::<c32>(), self.n, self.n, 1, self.step as isize) }
     }
 
+    /// Take over a finished panel: columns `panel` below row `panel.end`. At most two are in use.
     fn panel(&mut self, panel: Range<usize>) {
         self.turn ^= 1;
         self.panel = panel.clone();
@@ -216,6 +267,8 @@ impl Work for Job<'_> {
         });
     }
 
+    /// Queue A -= P P^T (no conjugation) for the last panel P, in columns `cols` from row
+    /// `cols.start` down. Queued work is done in order.
     fn update(&mut self, cols: Range<usize>) {
         let (skip, k) = (cols.start - self.panel.end, self.panel.len());
         let (rows, all) = (self.n - cols.start, self.n - self.panel.end);
@@ -238,6 +291,7 @@ impl Work for Job<'_> {
         self.good &= done.is_some();
     }
 
+    /// Start what is queued.
     fn submit(&mut self) {
         if let Some(b) = self.open.take() {
             // SAFETY: committed once.
@@ -246,6 +300,7 @@ impl Work for Job<'_> {
         }
     }
 
+    /// Wait for everything that was submitted before the last `but` submissions. False if it failed.
     fn wait(&mut self, but: usize) -> bool {
         while self.sent.len() > but {
             let b = self.sent.pop_front().unwrap();
@@ -256,6 +311,13 @@ impl Work for Job<'_> {
             });
         }
         self.good
+    }
+}
+
+impl Factor for Job<'_> {
+    fn substitute(&mut self, y: MatMut<'_, c32>, par: Par) -> bool {
+        <c32 as crate::solve::Field>::substitute(self.host().into_const(), y, par);
+        true
     }
 }
 

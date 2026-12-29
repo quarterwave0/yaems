@@ -1,11 +1,13 @@
 //! From a design to S-parameters: mesh, calibrate the ports, sweep adaptively.
 use crate::design::{Design, Outline, Port, Return, Shape, Via};
 use crate::far::{Fields, Plan, Sphere};
+use crate::known::Known;
 use crate::line::{self, Geometry};
 use crate::materials::C0;
 use crate::mesh::{self, Mesh, Region, Settings};
 use crate::mom::Solver;
 use faer::{Mat, c64, linalg::solvers::Solve};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::f64::consts::PI;
@@ -57,17 +59,18 @@ fn chain(y: &Mat<c64>) -> Two {
 /// Two lengths of plain line with this port at both ends. Their difference isolates the port.
 struct Calibration {
     width: f64,
-    layer: usize,
-    back: usize,
     /// Characteristic impedance from the cross-section solver, at the middle of the band.
     zc: f64,
     parts: Vec<Solver>,
     len: [f64; 2],
     /// Layer height under the port, mm.
     h: f64,
+    /// All that the results depend on, but for the frequency.
+    key: std::sync::Arc<str>,
 }
 
 /// What the port adds in front of the true reference plane, and the line's propagation constant.
+#[derive(Clone)]
 pub struct ErrorBox {
     pub chain: Two,
     #[cfg_attr(not(test), allow(dead_code))]
@@ -100,7 +103,7 @@ impl Calibration {
         let l0 = (12.0 * h).max(1.5 * width).max(0.5);
         let extra = (0.3 * wave).min(l0).max(0.1 * l0);
         let len = [l0, l0 + extra];
-        let mut parts = vec![];
+        let (mut parts, mut key) = (vec![], format!("{} {len:?} {set:?}", m.z));
         let most = |n: f64| format!("too large: port {} is {width:.1} mm wide, and the line that calibrates it would take {n:.0}{LIMIT}{MAX_UNKNOWNS}. Feed wide copper through a narrower trace, with the port at its end", port.id);
         let cells = 2.0 * len[1] * width / (set.hmax * set.hmax);
         if cells > 4.0 * MAX_UNKNOWNS as f64 {
@@ -120,13 +123,29 @@ impl Calibration {
             if m.bases.len() > MAX_UNKNOWNS {
                 return Err(most(m.bases.len() as f64));
             }
+            key += &format!("{:?}{:?}{:?}", s.stack, s.shapes, s.ports);
             parts.push(Solver::new(s, r, m));
         }
-        Ok(Self { width, layer: port.layer, back, zc: m.z, parts, len, h })
+        Ok(Self { width, zc: m.z, parts, len, h, key: key.into() })
+    }
+
+    /// Whether there is room for the matrices of several at once.
+    fn small(&self) -> bool {
+        self.parts.iter().all(|s| s.mesh.bases.len() < 700)
     }
 
     fn solve(&self, f: f64) -> ErrorBox {
-        let t: Vec<Two> = self.parts.iter().map(|s| chain(&s.solve(f, 1.0).0)).collect();
+        static BOXES: Known<(std::sync::Arc<str>, u64), ErrorBox> = Known::new();
+        let key = (self.key.clone(), f.to_bits());
+        BOXES.get(&key).unwrap_or_else(|| {
+            let e = self.work_out(f);
+            BOXES.put(key, e.clone(), 5000);
+            e
+        })
+    }
+
+    fn work_out(&self, f: f64) -> ErrorBox {
+        let t = beside(&self.parts, self.small(), |s| chain(&s.solve(f, 1.0).0));
         // t2 t1^-1 = E line(extra) E^-1: eigenvalues e^{+-g extra}, eigenvectors E (+-Zc, 1).
         let q = mul(&t[1], &inverse(&t[0]));
         let half = (q[0] + q[3]) * 0.5;
@@ -194,6 +213,9 @@ struct Solution {
     raw: (Mat<c64>, Mat<c64>),
 }
 
+/// Systems with fewer unknowns are solved at several frequencies at once where these are known.
+pub const AT_ONCE: usize = 1200;
+
 /// Weight of an error in the sums of currents, against one in S, when deciding whether to go on.
 const PROBE: f64 = 0.3;
 
@@ -251,21 +273,27 @@ impl Crossing {
     }
 
     fn solve(d: &Design, plan: Vec<(Vec<usize>, Vec<usize>, Option<Local>)>, set: &Settings, stop: &dyn Fn() -> bool) -> Result<Vec<Crossing>, String> {
-        let mut known: Vec<(String, Mat<f64>, Mat<f64>)> = vec![];
+        static HOLES: Known<String, (Mat<f64>, Mat<f64>)> = Known::new();
+        // Also those that the next call must work out again.
+        let mut known: Vec<(String, (Mat<f64>, Mat<f64>))> = vec![];
         let mut out = vec![];
         for (vias, planes, local) in plan {
             let Some(local) = local else { continue };
             if stop() {
                 return Err("cancelled".into());
             }
-            let key = format!("{local:?}");
-            let (l, c) = match known.iter().find(|k| k.0 == key) {
-                Some(k) => (k.1.clone(), k.2.clone()),
+            let key = format!("{local:?} {set:?}");
+            let (l, c) = match HOLES.get(&key).or_else(|| Some(known.iter().find(|k| k.0 == key)?.1.clone())) {
+                Some(x) => x,
                 None => {
                     let at = d.vias[vias[0]].at;
-                    let (l, c) = local.solve(set).map_err(|e| format!("via at ({}, {}), modelling its way through the planes: {e}", at[0], at[1]))?;
-                    known.push((key, l.clone(), c.clone()));
-                    (l, c)
+                    let (x, steady) = local.solve(set).map_err(|e| format!("via at ({}, {}), modelling its way through the planes: {e}", at[0], at[1]))?;
+                    if steady {
+                        HOLES.put(key, x.clone(), 1000);
+                    } else {
+                        known.push((key, x.clone()));
+                    }
+                    x
                 }
             };
             out.push(Crossing { vias, planes, l, c });
@@ -290,9 +318,9 @@ struct Local {
     span: [String; 2],
 }
 
-/// Two pieces of work, side by side or one after the other.
-fn both<A: Send, B: Send>(side: bool, a: impl FnOnce() -> A + Send, b: impl FnOnce() -> B + Send) -> (A, B) {
-    if side { rayon::join(a, b) } else { (a(), b()) }
+/// The same for each of `list`, side by side or one after the other.
+fn beside<T: Sync, R: Send>(list: &[T], side: bool, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    if side { list.par_iter().map(&f).collect() } else { list.iter().map(f).collect() }
 }
 
 /// How the error of a model starts that takes more memory than it may.
@@ -353,7 +381,8 @@ impl Local {
         }))
     }
 
-    fn solve(&self, set: &Settings) -> Result<(Mat<f64>, Mat<f64>), String> {
+    /// Inductances and capacitances, and whether they would come out the same with more memory.
+    fn solve(&self, set: &Settings) -> Result<((Mat<f64>, Mat<f64>), bool), String> {
         let m = self.vias.len();
         let hole = self.vias.iter().map(|v| v.2 / 2.0 + v.3).fold(0.0, f64::max);
         let spread = self.vias.last().unwrap().0;
@@ -420,34 +449,35 @@ impl Local {
             let z = odd.partial_piv_lu().solve(Mat::<c64>::identity(m, m));
             Ok((Mat::from_fn(m, m, |i, j| z[(i, j)].im / w), Mat::from_fn(m, m, |i, j| even[(i, j)].im / w)))
         };
-        let change = |layers, most: f64, side: bool, wave: f64| -> Result<(Mat<f64>, Mat<f64>), String> {
-            let (a, b) = both(side, || total(false, layers, most, wave), || total(true, layers, most, wave));
-            let (a, b) = (a?, b?);
-            Ok((a.0 - b.0, a.1 - b.1))
-        };
         // Ports read a little differently over drawn copper; lines without the via show how much.
-        let all = |most: f64, side: bool, wave: f64| both(side, || change([0, 1], most, side, wave), || both(side, || change([0, 0], most, side, wave), || change([1, 1], most, side, wave)));
-        // Six models at once, unless they are large.
+        let jobs = [[0, 1], [0, 0], [1, 1]].map(|layers| [(false, layers), (true, layers)]).concat();
         type Halves = Result<(Mat<f64>, Mat<f64>), String>;
-        let failed = |x: &(Halves, (Halves, Halves)), why: &str| [&x.0, &x.1.0, &x.1.1].iter().any(|r| r.as_ref().is_err_and(|e| e.contains(why)));
+        let failed = |x: &[Halves], why: &str| x.iter().any(|r| r.as_ref().is_err_and(|e| e.contains(why)));
         let free = || crate::compute::memory().max(crate::compute::ALWAYS);
-        let few = (free() / 6.0).min(0.2);
-        let mut got = all(few, true, set.wave);
-        if failed(&got, LARGE) && !failed(&got, LIMIT) {
-            got = all(free(), false, set.wave);
-        }
+        // All models at once, and then those that are too large for that.
+        let all = |wave: f64| {
+            let few = (free() / 6.0).min(0.2);
+            let mut got = beside(&jobs, true, |(solid, layers)| total(*solid, *layers, few, wave));
+            if !failed(&got, LIMIT) {
+                for (x, (solid, layers)) in got.iter_mut().zip(&jobs).filter(|(x, _)| x.as_ref().is_err_and(|e| e.contains(LARGE))) {
+                    *x = total(*solid, *layers, free(), wave);
+                }
+            }
+            got
+        };
+        let mut got = all(set.wave);
+        let steady = !failed(&got, LARGE);
         // Cells shrink next to a long wave, as signoff wants it, until there are too many.
         let short = set.wave.min(45.0 * set.hmax.min(cell));
-        if short < set.wave && (failed(&got, LARGE) || failed(&got, LIMIT)) {
-            got = all(few, true, short);
-            if failed(&got, LARGE) {
-                got = all(free(), false, short);
-            }
+        if short < set.wave && (!steady || failed(&got, LIMIT)) {
+            got = all(short);
         }
-        let (via, (a, b)) = got;
-        let (via, a, b) = (via?, a?, b?);
-        let half = faer::Scale(0.5);
-        Ok((via.0 - (a.0 + b.0) * half, via.1 - (a.1 + b.1) * half))
+        let got = got.into_iter().collect::<Result<Vec<_>, _>>()?;
+        let part = |f: fn(&(Mat<f64>, Mat<f64>)) -> &Mat<f64>| {
+            let change = |k: usize| f(&got[2 * k]) - f(&got[2 * k + 1]);
+            change(0) - (change(1) + change(2)) * faer::Scale(0.5)
+        };
+        Ok(((part(|x| &x.0), part(|x| &x.1)), steady))
     }
 }
 
@@ -582,7 +612,8 @@ impl Model {
         let far = k0 * er.sqrt() * (hi[0] - lo[0]).hypot(hi[1] - lo[1]);
         // Lines as wide as the ports, solved on their own to calibrate them. Under wide copper they can
         // be larger than the board.
-        let mut cals: Vec<Calibration> = vec![];
+        let spare = std::sync::Arc::<crate::spare::Spare>::default();
+        let mut lines: Vec<(&Port, f64, usize)> = vec![];
         let mut cal_of = vec![];
         for (k, p) in design.ports.iter().enumerate() {
             let Return::Layer(back) = p.back else {
@@ -591,18 +622,22 @@ impl Model {
             };
             let (_, m) = regions.iter().find(|r| !r.1.ports[k].is_empty()).ok_or(format!("port {}: could not connect it to the copper", p.id))?;
             let w = m.widths[k];
-            let i = cals.iter().position(|c| c.layer == p.layer && c.back == back && (c.width / w - 1.0).abs() < 0.02);
-            cal_of.push(Some(match i {
-                Some(i) => i,
-                None => {
-                    if stop() {
-                        return Err("cancelled".into());
-                    }
-                    cals.push(Calibration::new(&design, p, w, back, band, &set)?);
-                    cals.len() - 1
-                }
-            }));
+            let i = lines.iter().position(|l| l.0.layer == p.layer && l.2 == back && (l.1 / w - 1.0).abs() < 0.02);
+            cal_of.push(Some(i.unwrap_or(lines.len())));
+            if i.is_none() {
+                lines.push((p, w, back));
+            }
         }
+        if stop() {
+            return Err("cancelled".into());
+        }
+        let end = crate::compute::deadline();
+        let cals = lines.par_iter().map(|(p, w, back)| {
+            let _until = crate::compute::until(end);
+            let mut c = Calibration::new(&design, p, *w, *back, band, &set)?;
+            c.parts.iter_mut().for_each(|s| s.spare = spare.clone());
+            Ok(c)
+        }).collect::<Vec<Result<Calibration, String>>>().into_iter().collect::<Result<Vec<_>, _>>()?;
         let lines = cals.iter().flat_map(|c| &c.parts).map(|s| s.mesh.bases.len()).max().unwrap_or(0);
         let largest = unknowns.max(lines);
         // Kernels are tabulated for every two heights, from more wave numbers the thinner a layer is
@@ -614,7 +649,7 @@ impl Model {
             tables += 2.0 * heights * heights * (1200.0 + 500.0 * r.height() / thin);
             kept += 2.0 * heights * heights * (1200.0 + 8.0 * far);
         }
-        let memory = 32e-9 * ((largest as f64).powi(2) + kept) + 1.5e-6 * (design.ports.len() * plan.sphere.len()) as f64;
+        let memory = 32e-9 * ((largest as f64).powi(2) + kept) * if largest < AT_ONCE && band.0 < band.1 { 5.0 } else { 1.0 } + 1.5e-6 * (design.ports.len() * plan.sphere.len()) as f64;
         let turns = (hi[0] - lo[0]).hypot(hi[1] - lo[1]) * er.sqrt() * (band.1 - band.0) / (C0 * 1e3);
         gate(&Size { unknowns, simple, dropped, rough, memory, seconds: Self::estimate(largest, 2.6e-6 * far * far + 5e-8 * tables) * if band.0 == band.1 { 1.0 } else { 14f64.max(8.0 + 3.0 * turns) } + 1.5 * kinds.len() as f64 })?;
         let traces = design.ports.iter().zip(&cal_of).filter_map(|(p, c)| {
@@ -629,7 +664,11 @@ impl Model {
             alone.then_some((p.id, c.width, c.zc))
         }).collect();
         let holes = Crossing::solve(&design, crossings, &set, stop)?;
-        let solvers: Vec<Solver> = regions.into_iter().map(|(r, m)| Solver::new(design.clone(), r, m)).collect();
+        let solvers: Vec<Solver> = regions.into_iter().map(|(r, m)| {
+            let mut s = Solver::new(design.clone(), r, m);
+            s.spare = spare.clone();
+            s
+        }).collect();
         let open = |f: fn(&Region) -> Option<usize>| solvers.iter().any(|s| f(s.region()).is_none());
         let shut = [!open(|r| r.top), !open(|r| r.bottom)];
         Ok(Self { design, solvers, holes, cals, cal_of, unknowns, largest, traces, floor, tol, plan, shut, cells: wave / set.hmax })
@@ -638,7 +677,7 @@ impl Model {
     /// Rough seconds per frequency, measured on a 12-core laptop, with those that the kernels take.
     fn estimate(unknowns: usize, kernels: f64) -> f64 {
         let n = unknowns as f64;
-        let device = crate::gpu::device().is_some_and(|d| unknowns >= d.least());
+        let device = crate::gpu::device_for(unknowns).is_some();
         let slower = crate::compute::speedup(12) / crate::compute::speedup(crate::compute::threads());
         0.01 + slower * (kernels + 1.5e-8 * n * n + if device { 0.0 } else { 2.6e-12 * n * n * n }) + if device { 0.35e-12 * n * n * n } else { 0.0 }
     }
@@ -651,7 +690,7 @@ impl Model {
         links.dedup();
         let mut full = Mat::<c64>::zeros(n + links.len(), n + links.len());
         let w = 2.0 * PI * f;
-        let boxes: Vec<ErrorBox> = self.cals.iter().map(|c| c.solve(f)).collect();
+        let boxes: Vec<ErrorBox> = beside(&self.cals, self.cals.iter().all(|c| c.small()), |c| c.solve(f));
         // Calibration multiplies all impedances by this. Parts have their true values, so
         // they go in divided by it. Holes were worked out for the mesh, before calibration.
         let scale = (self.cal_of.iter().map(|c| c.map_or(0.0, |c| boxes[c].scale.ln())).sum::<f64>() / n.max(1) as f64).exp();
@@ -790,34 +829,30 @@ impl Model {
         let mut ys: Vec<Vec<c64>> = vec![];
         let mut far: Vec<Vec<Fields>> = vec![];
         let one = |f: f64| {
-            if stop() {
-                return Err("cancelled".to_string());
-            }
             let x = self.solve(f).1;
             if (0..n * n).any(|k| !x.s[(k / n, k % n)].norm().is_finite()) {
                 return Err(format!("no valid result at {} GHz; check part values and port impedances", f / 1e9));
             }
             let far = self.fields(f, &x);
             let probes = self.probes(&x);
-            Ok((flat(x.s).into_iter().chain(probes).collect(), far))
+            Ok::<_, String>((flat(x.s).into_iter().chain(probes).collect(), far))
         };
-        let mut add = |f: f64, fs: &mut Vec<f64>| {
-            let (y, e) = one(f)?;
-            ys.push(y);
-            far.push(e);
-            fs.push(f);
-            Ok::<_, String>(Rational::fit(fs, &ys))
-        };
-        if f1 / f0 - 1.0 < 1e-9 {
-            let fit = add(f0, &mut fs)?;
-            return Ok(Sweep { far: Far::new(&fit, &fs, far, self.plan.sphere), fit: fit.first(n * n), samples: fs, err: 0.0 });
-        }
-        for k in 0..5 {
+        let first: Vec<f64> = if f1 / f0 - 1.0 < 1e-9 { vec![f0] } else { (0..5).map(|k| 0.5 * (f0 + f1) - 0.5 * (f1 - f0) * (PI * k as f64 / 4.0).cos()).collect() };
+        // Small systems keep few threads busy, so take these all at once.
+        for fs_now in first.chunks(if self.largest < AT_ONCE { 5 } else { 1 }) {
             if stop() {
                 return Err("cancelled".into());
             }
-            let x = (PI * k as f64 / 4.0).cos();
-            add(0.5 * (f0 + f1) - 0.5 * (f1 - f0) * x, &mut fs)?;
+            for (f, r) in fs_now.iter().zip(beside(fs_now, true, |f| one(*f))) {
+                let (y, e) = r?;
+                ys.push(y);
+                far.push(e);
+                fs.push(*f);
+            }
+        }
+        if first.len() == 1 {
+            let fit = Rational::fit(&fs, &ys);
+            return Ok(Sweep { far: Far::new(&fit, &fs, far, self.plan.sphere), fit: fit.first(n * n), samples: fs, err: 0.0 });
         }
         let grid: Vec<f64> = (0..=400).map(|i| f0 + (f1 - f0) * i as f64 / 400.0).collect();
         // Compare fits with and without the newest point.
@@ -921,6 +956,13 @@ mod rows {
 }
 
 impl Rational {
+    /// Whether both say the same up to rounding.
+    pub fn agrees(&self, other: &Self) -> bool {
+        self.x.len() == other.x.len()
+            && self.x.iter().zip(&other.x).all(|(a, b)| (a - b).abs() <= 1e-9 * a.abs())
+            && self.y.iter().flatten().zip(other.y.iter().flatten()).all(|(a, b)| (a - b).norm() < 1e-7)
+    }
+
     pub fn fit(xs: &[f64], ys: &[Vec<c64>]) -> Self {
         let n = xs.len();
         let m = n.div_ceil(2);
