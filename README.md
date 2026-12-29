@@ -61,7 +61,7 @@ Make of this what you will. If you have a really good idea for what YAEMS _shoul
 Q: How did you make it?
 - Opus 5.6 on high. 
 - A thousand or so CPU hours of computational time on my own cluster validating results against openEMS, generating new PCBs, generating weird and malformed PCBs, and using them to find weird bugs so you don't have to
-- I ran a lot of it on my Macbook Pro, which is also why GPU support is Metal only right now. Great for big boards. I will do CUDA eventually.
+- I ran a lot of it on my Macbook Pro. GPU acceleration, which works on both Metal and CUDA, is great for big boards.
 
 Q: Detailed docs?
 - GitHub wiki, hopefully. It will eventually have all of the details about the innards of YAEMS and benchmark results/interpretations.
