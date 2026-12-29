@@ -3,12 +3,15 @@
 //! Static images carry everything singular and are integrated analytically over the source cell,
 //! once per mesh. The rest of each kernel is smooth and is sampled from tables at each frequency.
 use crate::design::{Design, Element};
+use crate::fill::{Batch, Far, Room, Sums};
 use crate::green::{Bound, Green, Image, Level, Media, Pair};
 use crate::materials::{EPS0, MU0, surface_resistance};
 use crate::mesh::{Basis, Cell, Mesh, P3, Region, Shape};
+use crate::spare::{Block, Spare};
 use crate::stack::Layer;
 use crate::loops::Loops;
-use crate::solve::{double, par_columns, single};
+use crate::near::{self, Polygon, Spot, Spots};
+use crate::solve::{double, single};
 use faer::{Mat, MatMut, c64};
 use rayon::prelude::*;
 use std::f64::consts::PI;
@@ -71,16 +74,18 @@ fn norm(a: P3) -> f64 {
     dot(a, a).sqrt()
 }
 
+/// Points that resolve distances of about `reach` along a side.
+fn along(len: f64, reach: f64) -> usize {
+    let r = len / reach.max(1e-9);
+    if r < 0.35 { 1 } else if r < 1.0 { 2 } else if r < 2.0 { 3 } else if r < 5.0 { 5 } else { 8 }
+}
+
 /// Points and weights (summing to the area) resolving distances of about `reach`.
 fn points(c: &Cell, reach: f64, extra: usize, out: &mut Vec<(P3, f64)>) {
     out.clear();
-    let n = |len: f64| {
-        let r = len / reach.max(1e-9);
-        (if r < 0.35 { 1 } else if r < 1.0 { 2 } else if r < 2.0 { 3 } else if r < 5.0 { 5 } else { 8 }) + extra
-    };
+    let n = |len: f64| along(len, reach) + extra;
     if c.shape == Shape::Tri {
-        let size = c.area.sqrt() * 1.5;
-        let k = n(size);
+        let k = n(c.area.sqrt() * 1.5);
         let mut push = |a: P3, b: P3, d: P3, area: f64, rule: &[(f64, f64, f64)]| {
             for (u, v, w) in rule {
                 let t = 1.0 - u - v;
@@ -117,44 +122,6 @@ fn points(c: &Cell, reach: f64, extra: usize, out: &mut Vec<(P3, f64)>) {
     }
 }
 
-/// Integrals over a planar polygon of 1/R and of (r' - p)/R, where p is the observer's projection
-/// onto the plane. Vertices in 3D; works in the polygon's own plane.
-fn potential(r: P3, v: &[P3]) -> (f64, P3) {
-    let n = v.len();
-    let cross = |a: P3, b: P3| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
-    let nn = cross(sub(v[1], v[0]), sub(v[2], v[0]));
-    let l = norm(nn);
-    let nn = [nn[0] / l, nn[1] / l, nn[2] / l];
-    let h = dot(sub(r, v[0]), nn);
-    let d = h.abs();
-    let (mut i0, mut i1) = (0.0, [0.0; 3]);
-    for k in 0..n {
-        let (a, b) = (v[k], v[(k + 1) % n]);
-        let e = sub(b, a);
-        let len = norm(e);
-        let s = [e[0] / len, e[1] / len, e[2] / len];
-        let m = cross(s, nn); // outward in-plane normal for counter-clockwise order about nn
-        let ra = sub(a, r);
-        let (sm, p0) = (dot(ra, s), dot(ra, m));
-        let sp = sm + len;
-        let r02 = p0 * p0 + d * d;
-        let (rm, rp) = ((r02 + sm * sm).sqrt(), (r02 + sp * sp).sqrt());
-        // ln((R+ + s+)/(R- + s-)) without cancellation.
-        let f = if sm > 0.0 { ((rp + sp) / (rm + sm)).ln() } else if sp < 0.0 { ((rm - sm) / (rp - sp)).ln() } else { ((rp + sp) * (rm - sm) / r02.max(1e-300)).ln() };
-        if p0.abs() > 1e-12 * len {
-            i0 += p0 * f;
-            if d > 1e-12 * len {
-                i0 -= d * ((p0 * sp).atan2(r02 + d * rp) - (p0 * sm).atan2(r02 + d * rm));
-            }
-        }
-        let g = 0.5 * (if r02 > 0.0 { r02 * f } else { 0.0 } + sp * rp - sm * rm);
-        for i in 0..3 {
-            i1[i] += m[i] * g;
-        }
-    }
-    (i0, i1)
-}
-
 /// Moments of a kernel over a pair of cells, with positions relative to the cell centres.
 /// Order: 1, r (2), r' (2), r r' (4). In-plane axes are x, y for sheets; z only for walls.
 #[derive(Clone, Copy)]
@@ -179,13 +146,20 @@ fn plane(c: &Cell, p: P3) -> [f64; 2] {
 
 /// One cell's share of a basis function: f = scale * D (r - from), in `plane` coordinates.
 #[derive(Clone, Copy)]
-struct Form {
-    basis: usize,
+pub struct Form {
+    pub basis: usize,
     /// +-1/area: the charge this half carries per unit current, up to 1/jw.
-    div: f64,
+    pub div: f64,
     /// f = m r + c, with m symmetric 2x2.
     m: [f64; 3],
     c: [f64; 2],
+}
+
+impl Form {
+    /// Value at a point in `plane` coordinates.
+    pub fn at(&self, r: [f64; 2]) -> [f64; 2] {
+        [self.m[0] * r[0] + self.m[1] * r[1] + self.c[0], self.m[1] * r[0] + self.m[2] * r[1] + self.c[1]]
+    }
 }
 
 fn forms(mesh: &Mesh) -> Vec<Vec<Form>> {
@@ -225,6 +199,18 @@ fn vector_term(i: &Form, j: &Form, k: &Moments<c64>) -> c64 {
 struct Near {
     b: usize,
     images: Vec<Moments<f64>>,
+    /// Where the rest of the kernels is sampled on both cells, and for a wall and a sheet where all
+    /// of the vector kernel is.
+    rest: [u32; 2],
+    fine: Option<[u32; 2]>,
+}
+
+/// Room for the points of one pair: number of the image, position on the observer, weight, and
+/// position from where the source is seen as in that image.
+#[derive(Default)]
+struct Static {
+    pts: Vec<(P3, f64)>,
+    at: Vec<(usize, [f64; 2], f64, P3)>,
 }
 
 /// Quadrature points of a cell: position, weight, table level.
@@ -243,9 +229,12 @@ pub struct Solver {
     rmax: f64,
     /// For each cell, its near pairs with index <= its own, sorted.
     near: Vec<Vec<Near>>,
+    spots: Spots,
     /// Highest frequency, as bits, at which single precision was not enough.
     weak: std::sync::atomic::AtomicU64,
     loops: Loops,
+    far: Far,
+    pub spare: std::sync::Arc<Spare>,
 }
 
 /// A += A^T, in halves down to tiles that fit the cache.
@@ -315,11 +304,13 @@ impl Solver {
         let rmax = (hi[0] - lo[0]).hypot(hi[1] - lo[1]).max(1.0) * 1.01;
         let forms = forms(&mesh);
         let loops = Loops::new(&mesh);
-        let mut s = Self { design, region, mesh, forms, levels, sets: vec![], level, size, rmax, near: vec![], weak: Default::default(), loops };
+        let mut s = Self { design, region, mesh, forms, levels, sets: vec![], level, size, rmax, near: vec![], spots: Default::default(), weak: Default::default(), loops, far: Default::default(), spare: Default::default() };
         let mut media = s.media(1e9);
         media.layers.iter_mut().for_each(|l| l.1.im = 0.0);
         s.sets = Green::image_sets(&media, &s.levels, &like);
         s.near = s.find_near();
+        s.place_spots();
+        s.far = Far::new(&s.mesh, &s.forms, |c, two| s.far_points(c, two), |c, p| plane(&s.mesh.cells[c], p), |a| s.near[a].iter().map(|h| h.b).collect());
         s
     }
 
@@ -362,7 +353,7 @@ impl Solver {
         (0..cells.len())
             .into_par_iter()
             .map(|a| {
-                let mut pts = vec![];
+                let mut buf = Static::default();
                 let mut out = vec![];
                 for b in 0..=a {
                     let d = sub(cells[a].center, cells[b].center);
@@ -372,154 +363,212 @@ impl Solver {
                     }
                     let (o, s, kind) = self.order(a, b);
                     let set = &self.sets[self.level[o] * n + self.level[s]];
-                    let images = set
-                        .iter()
-                        .map(|im| {
-                            let (co, cs) = (&cells[o], &cells[s]);
-                            let half = |c: &Cell| if c.shape == Shape::Wall { 0.5 * (c.v[3][2] - c.v[0][2]) } else { 0.0 };
-                            let gap = ((co.center[2] - im.flip * cs.center[2] - im.shift).abs() - half(co) - half(cs)).max(0.0);
-                            let mut m = Self::static_moments(co, cs, im, (rho - reach).max(0.0).hypot(gap), &mut pts);
-                            if o != a && kind != Pair::Mixed {
-                                let k = m.0;
-                                m.0 = [k[0], k[3], k[4], k[1], k[2], k[5], k[7], k[6], k[8]];
-                            }
-                            m
-                        })
-                        .collect();
-                    out.push(Near { b, images });
+                    let (co, cs) = (&cells[o], &cells[s]);
+                    let half = |c: &Cell| if c.shape == Shape::Wall { 0.5 * (c.v[3][2] - c.v[0][2]) } else { 0.0 };
+                    let mut images = Self::static_moments(co, cs, set, |im| {
+                        let gap = ((co.center[2] - im.flip * cs.center[2] - im.shift).abs() - half(co) - half(cs)).max(0.0);
+                        (rho - reach).max(0.0).hypot(gap)
+                    }, &mut buf);
+                    if o != a && kind != Pair::Mixed {
+                        for m in &mut images {
+                            let k = m.0;
+                            m.0 = [k[0], k[3], k[4], k[1], k[2], k[5], k[7], k[6], k[8]];
+                        }
+                    }
+                    out.push(Near { b, images, rest: [0; 2], fine: None });
                 }
                 out
             })
             .collect()
     }
 
-    /// Moments of 1/(4 pi R) for one image: analytic over the source, numeric over the observer.
-    fn static_moments(o: &Cell, s: &Cell, im: &Image, space: f64, pts: &mut Vec<(P3, f64)>) -> Moments<f64> {
+    /// Moments of 1/(4 pi R) for each image: analytic over the source, numeric over the observer,
+    /// which is at least `space` away.
+    fn static_moments(o: &Cell, s: &Cell, images: &[Image], space: impl Fn(&Image) -> f64, buf: &mut Static) -> Vec<Moments<f64>> {
         let n = if s.shape == Shape::Tri { 3 } else { 4 };
-        let mirror = |p: P3| [p[0], p[1], im.flip * p[2] + im.shift];
-        let v: [P3; 4] = std::array::from_fn(|i| mirror(s.v[i]));
-        let c = mirror(s.center);
         let narrow = |c: &Cell| if c.shape == Shape::Tri { c.area.sqrt() } else { norm(sub(c.v[1], c.v[0])).min(norm(sub(c.v[3], c.v[0]))) };
-        points(o, space.max(0.6 * narrow(s).max(narrow(o))), 1, pts);
-        let mut m = [0.0; 9];
-        for &(p, w) in pts.iter() {
-            let (i0, i1) = potential(p, &v[..n]);
-            // r'/R with r' measured from the source centre, along the unmirrored axes.
-            let r1 = if s.shape == Shape::Wall { [im.flip * (i1[2] + (p[2] - c[2]) * i0), 0.0] } else { [i1[0] + (p[0] - c[0]) * i0, i1[1] + (p[1] - c[1]) * i0] };
-            accumulate(&mut m, plane(o, p), w / (4.0 * PI), i0, r1);
+        let least = 0.6 * narrow(s).max(narrow(o));
+        let mut out = vec![Moments([0.0; 9]); images.len()];
+        for flip in [1.0, -1.0] {
+            // Rather than the source, which stays in place, the observer is moved for each image.
+            buf.at.clear();
+            for (k, im) in images.iter().enumerate().filter(|(_, im)| im.flip == flip) {
+                points(o, space(im).max(least), 1, &mut buf.pts);
+                buf.at.extend(buf.pts.iter().map(|(p, w)| (k, plane(o, *p), w / (4.0 * PI), [p[0], p[1], p[2] - im.shift])));
+            }
+            if buf.at.is_empty() {
+                continue;
+            }
+            let mirror = |p: P3| [p[0], p[1], flip * p[2]];
+            let v: [P3; 4] = std::array::from_fn(|i| mirror(s.v[i]));
+            let (polygon, c) = (Polygon::new(&v[..n]), mirror(s.center));
+            for at in buf.at.chunks(near::N) {
+                let r = std::array::from_fn(|x| std::array::from_fn(|i| at[i.min(at.len() - 1)].3[x]));
+                let (i0, i1) = polygon.potentials(&r);
+                for (i, (k, a, w, p)) in at.iter().enumerate() {
+                    // r'/R with r' measured from the source centre, along the unmirrored axes.
+                    let r1 = |x: usize| i1[x][i] + (p[x] - c[x]) * i0[i];
+                    let r1 = if s.shape == Shape::Wall { [flip * r1(2), 0.0] } else { [r1(0), r1(1)] };
+                    accumulate(&mut out[*k].0, *a, *w, i0[i], r1);
+                }
+            }
         }
-        Moments(m)
+        out
     }
 
-    /// Quadrature points of a cell at its table heights.
-    fn table_points(&self, c: usize, reach: f64, tmp: &mut Vec<(P3, f64)>, out: &mut Points) {
+    /// Decide where the kernels are sampled for every near pair.
+    fn place_spots(&mut self) {
+        let mut near = std::mem::take(&mut self.near);
+        let mut spots = Spots::default();
+        let mut set = |c: usize, reach: f64| {
+            let cell = &self.mesh.cells[c];
+            let side = |k: usize| norm(sub(cell.v[k], cell.v[0]));
+            let counts = match cell.shape {
+                Shape::Tri => [along(cell.area.sqrt() * 1.5, reach), 1],
+                Shape::Rect => [along(side(1), reach), along(side(3), reach)],
+                Shape::Wall => [along(side(1), reach).min(3), 2],
+            };
+            spots.set(c, counts, |out| self.sample(c, reach, counts[0], out))
+        };
+        for (a, hits) in near.iter_mut().enumerate() {
+            for hit in hits.iter_mut().filter(|h| !self.forms[a].is_empty() && !self.forms[h.b].is_empty()) {
+                let b = hit.b;
+                let d = sub(self.mesh.cells[a].center, self.mesh.cells[b].center);
+                let rho = d[0].hypot(d[1]);
+                // What remains after the images varies over the board height, not the cell distance.
+                let reach = (0.5 * self.region.height()).max(0.5 * rho);
+                hit.rest = [set(a, reach), set(b, reach)];
+                if self.order(a, b).2 == Pair::Mixed {
+                    // 1/rho near a shared edge: sample more finely.
+                    let fine = rho.max(0.25 * self.size[a].min(self.size[b]).min(reach));
+                    hit.fine = Some([set(a, fine), set(b, fine)]);
+                }
+            }
+        }
+        (self.near, self.spots) = (near, spots);
+    }
+
+    /// Quadrature points of a cell at its table heights, `count` along the foot of a wall.
+    fn sample(&self, c: usize, reach: f64, count: usize, out: &mut Vec<Spot>) {
         let (cell, l) = (&self.mesh.cells[c], self.level[c]);
-        out.clear();
+        let mut push = |p: P3, w: f64, level: usize| out.push(Spot { x: p[0], y: p[1], w, level, at: plane(cell, p) });
         if cell.shape != Shape::Wall {
-            points(cell, reach, 0, tmp);
-            out.extend(tmp.iter().map(|(p, w)| (*p, *w, l)));
+            let mut tmp = vec![];
+            points(cell, reach, 0, &mut tmp);
+            tmp.iter().for_each(|(p, w)| push(*p, *w, l));
             return;
         }
         let e = sub(cell.v[1], cell.v[0]);
-        let r = norm(e) / reach;
-        for (u, w) in line_rule(if r < 0.35 { 1 } else if r < 1.0 { 2 } else { 3 }) {
+        for (u, w) in line_rule(count) {
             for k in 0..2 {
-                out.push(([cell.v[0][0] + u * e[0], cell.v[0][1] + u * e[1], self.levels[l + k].z], w * 0.5 * cell.area, l + k));
+                push([cell.v[0][0] + u * e[0], cell.v[0][1] + u * e[1], self.levels[l + k].z], w * 0.5 * cell.area, l + k);
             }
         }
     }
 
-    /// Interaction of cell `a` with cell `b`: calls `add(i, j, z)` for every pair of forms.
-    #[allow(clippy::too_many_arguments)]
-    fn interact(&self, g: &Green, a: usize, b: usize, near: Option<&Near>, zl: c64, zc: c64, buf: &mut Buffers, mut add: impl FnMut(&Form, &Form, c64)) {
-        let (ca, cb) = (&self.mesh.cells[a], &self.mesh.cells[b]);
-        let (o, s, kind) = self.order(a, b);
-        let d = sub(ca.center, cb.center);
-        let rho = d[0].hypot(d[1]);
-        // What remains after the images varies over the board height, not the cell distance.
-        let reach = if near.is_some() { (0.5 * self.region.height()).max(0.5 * rho) } else { rho };
-        self.table_points(a, reach, &mut buf.tmp, &mut buf.a);
-        self.table_points(b, reach, &mut buf.tmp, &mut buf.b);
-        let mut phi = c64::ZERO;
-        if kind != Pair::Mixed {
-            let mut m = [c64::ZERO; 9];
-            for &(p, wp, lp) in &buf.a {
-                let r = plane(ca, p);
-                for &(q, wq, lq) in &buf.b {
-                    let rho = (p[0] - q[0]).hypot(p[1] - q[1]);
-                    let k = if near.is_some() { g.rest(lp, lq, rho) } else { g.eval(lp, lq, rho) };
-                    let w = wp * wq;
-                    phi += k[0] * w;
-                    let t = plane(cb, q);
-                    let kv = k[1] * w;
-                    let (r0, r1) = (kv * r[0], kv * r[1]);
-                    for (m, x) in m.iter_mut().zip([kv, r0, r1, kv * t[0], kv * t[1], r0 * t[0], r0 * t[1], r1 * t[0], r1 * t[1]]) {
-                        *m += x;
+    /// The same for a cell seen from afar, with two points along the sides that `two` says and else one.
+    fn far_points(&self, c: usize, two: [bool; 2]) -> Points {
+        let (cell, l) = (&self.mesh.cells[c], self.level[c]);
+        let at = |a: P3, b: P3, d: P3, u: f64, v: f64| -> P3 { std::array::from_fn(|i| a[i] + u * (b[i] - a[i]) + v * (d[i] - a[i])) };
+        let v = &cell.v;
+        let rule = |k: usize| line_rule(1 + usize::from(two[k]));
+        match cell.shape {
+            Shape::Tri if two[0] => T3.iter().map(|(a, b, w)| (at(v[2], v[0], v[1], *a, *b), w * cell.area, l)).collect(),
+            Shape::Tri => vec![(cell.center, cell.area, l)],
+            Shape::Rect => rule(0).iter().flat_map(|(u, wu)| rule(1).iter().map(move |(t, wt)| (at(v[0], v[1], v[3], *u, *t), wu * wt * cell.area, l))).collect(),
+            Shape::Wall => rule(0).iter().flat_map(|(u, w)| (0..2).map(move |k| {
+                let p = at(v[0], v[1], v[0], *u, 0.0);
+                ([p[0], p[1], self.levels[l + k].z], w * 0.5 * cell.area, l + k)
+            })).collect(),
+        }
+    }
+
+    /// Interactions of cell `a` with all that are near, added to `sums`.
+    fn close(&self, g: &Green, a: usize, zl: c64, zc: c64, buf: &mut Buffers, sums: &mut Sums) {
+        let hits = || self.near[a].iter().filter(|h| !self.forms[h.b].is_empty());
+        let (rest, fine) = (&mut buf.rest, &mut buf.fine);
+        for (batch, fine) in [(&mut *rest, false), (&mut *fine, true)] {
+            batch.clear();
+            for [x, y] in hits().filter_map(|h| if fine { h.fine } else { Some(h.rest) }) {
+                for p in self.spots.of(x) {
+                    for q in self.spots.of(y) {
+                        batch.push(g.slot(p.level, q.level), (p.x - q.x).powi(2) + (p.y - q.y).powi(2));
                     }
                 }
             }
-            if let Some(n) = near {
-                for (im, st) in g.images(self.level[o], self.level[s]).iter().zip(&n.images) {
+        }
+        rest.look_up::<false>(g);
+        fine.look_up::<true>(g);
+        let (mut rest, mut fine) = (rest.k.iter(), fine.r2.iter().zip(&fine.k));
+        for hit in hits() {
+            let b = hit.b;
+            let half = if a == b { 0.5 } else { 1.0 };
+            let (o, s, kind) = self.order(a, b);
+            let images = g.images(self.level[o], self.level[s]).iter().zip(&hit.images);
+            let [pa, pb] = hit.rest.map(|r| self.spots.of(r));
+            let mut phi = c64::ZERO;
+            if kind != Pair::Mixed {
+                let mut m = [[0.0; 2]; 9];
+                for p in pa {
+                    for (q, k) in pb.iter().zip(&mut rest) {
+                        let w = p.w * q.w;
+                        phi += c64::new(k[0], k[1]) * w;
+                        let (r, t) = (p.at, q.at);
+                        for (m, x) in m.iter_mut().zip([1.0, r[0], r[1], t[0], t[1], r[0] * t[0], r[0] * t[1], r[1] * t[0], r[1] * t[1]]) {
+                            *m = [m[0] + x * w * k[2], m[1] + x * w * k[3]];
+                        }
+                    }
+                }
+                let mut m = m.map(|m| c64::new(m[0], m[1]));
+                for (im, st) in images {
                     phi += im.phi * st.0[0];
                     for (m, x) in m.iter_mut().zip(st.0) {
                         *m += im.vec * x;
                     }
                 }
+                let m = Moments(m);
+                for (k, i) in self.forms[a].iter().enumerate() {
+                    for j in &self.forms[b] {
+                        sums.add(k, j.basis, (zl * vector_term(i, j, &m) + zc * phi * (i.div * j.div)) * half);
+                    }
+                }
+                continue;
             }
-            let m = Moments(m);
-            for i in &self.forms[a] {
-                for j in &self.forms[b] {
-                    add(i, j, zl * vector_term(i, j, &m) + zc * phi * (i.div * j.div));
+            // Wall against sheet: the potential as above, and Kzr along the horizontal direction.
+            for p in pa {
+                for (q, k) in pb.iter().zip(&mut rest) {
+                    phi += c64::new(k[0], k[1]) * (p.w * q.w);
                 }
             }
-            return;
-        }
-        // Wall against sheet: the potential as above, and Kzr along the horizontal direction.
-        let (wall, sheet) = if o == a { (&buf.a, &buf.b) } else { (&buf.b, &buf.a) };
-        for &(p, wp, lp) in wall {
-            for &(q, wq, lq) in sheet {
-                let rho = (p[0] - q[0]).hypot(p[1] - q[1]);
-                phi += (if near.is_some() { g.rest(lp, lq, rho) } else { g.eval(lp, lq, rho) })[0] * (wp * wq);
-            }
-        }
-        if let Some(n) = near {
-            for (im, st) in g.images(self.level[o], self.level[s]).iter().zip(&n.images) {
+            for (im, st) in images {
                 phi += im.phi * st.0[0];
             }
-            // 1/rho near a shared edge: sample more finely.
-            let fine = 0.25 * self.size[a].min(self.size[b]).min(reach);
-            self.table_points(a, rho.max(fine), &mut buf.tmp, &mut buf.a);
-            self.table_points(b, rho.max(fine), &mut buf.tmp, &mut buf.b);
-        }
-        let (wall, sheet) = if o == a { (&buf.a, &buf.b) } else { (&buf.b, &buf.a) };
-        // Moments of Kzr u and Kzr z u, each alone and times the sheet position.
-        let mut m = [[c64::ZERO; 6]; 2];
-        for &(p, wp, lp) in wall {
-            let z = plane(&self.mesh.cells[o], p)[0];
-            for &(q, wq, lq) in sheet {
-                let (dx, dy) = (p[0] - q[0], p[1] - q[1]);
-                let rho = dx.hypot(dy);
-                if rho < 1e-9 {
-                    continue;
-                }
-                let k = g.eval(lp, lq, rho)[1] * (wp * wq / rho);
-                let t = plane(&self.mesh.cells[s], q);
-                let u = [k * dx, k * dy];
-                for (m, x) in m[0].iter_mut().zip([u[0], u[1], u[0] * t[0], u[0] * t[1], u[1] * t[0], u[1] * t[1]]) {
-                    *m += x;
-                }
-                for (m, x) in m[1].iter_mut().zip([u[0], u[1], u[0] * t[0], u[0] * t[1], u[1] * t[0], u[1] * t[1]]) {
-                    *m += x * z;
+            // Moments of Kzr u and Kzr z u, each alone and times the sheet position.
+            let mut m = [[c64::ZERO; 6]; 2];
+            let [pa, pb] = hit.fine.unwrap().map(|r| self.spots.of(r));
+            for p in pa {
+                for (q, (r2, k)) in pb.iter().zip(&mut fine) {
+                    if *r2 < 1e-18 {
+                        continue;
+                    }
+                    let (wall, sheet) = if o == a { (p, q) } else { (q, p) };
+                    let k = c64::new(k[2], k[3]) * (p.w * q.w / r2.sqrt());
+                    let (z, t) = (wall.at[0], sheet.at);
+                    let u = [k * (wall.x - sheet.x), k * (wall.y - sheet.y)];
+                    for (i, x) in [u[0], u[1], u[0] * t[0], u[0] * t[1], u[1] * t[0], u[1] * t[1]].into_iter().enumerate() {
+                        m[0][i] += x;
+                        m[1][i] += x * z;
+                    }
                 }
             }
-        }
-        for w in &self.forms[o] {
-            for h in &self.forms[s] {
-                // u . (M r + c)
-                let flow = |k: &[c64; 6]| k[0] * h.c[0] + k[1] * h.c[1] + k[2] * h.m[0] + (k[3] + k[4]) * h.m[1] + k[5] * h.m[2];
-                let v = flow(&m[0]) * w.c[0] + flow(&m[1]) * w.m[0];
-                let z = zl * v + zc * phi * (w.div * h.div);
-                if o == a { add(w, h, z) } else { add(h, w, z) }
+            for (k, i) in self.forms[a].iter().enumerate() {
+                for j in &self.forms[b] {
+                    let (w, h) = if o == a { (i, j) } else { (j, i) };
+                    // u . (M r + c)
+                    let flow = |k: &[c64; 6]| k[0] * h.c[0] + k[1] * h.c[1] + k[2] * h.m[0] + (k[3] + k[4]) * h.m[1] + k[5] * h.m[2];
+                    let v = flow(&m[0]) * w.c[0] + flow(&m[1]) * w.m[0];
+                    sums.add(k, j.basis, zl * v + zc * phi * (w.div * h.div));
+                }
             }
         }
     }
@@ -571,34 +620,24 @@ impl Solver {
     }
 
     /// Impedance matrix without parts or ports.
-    fn fill(&self, f_hz: f64) -> Mat<c64> {
+    fn fill(&self, f_hz: f64) -> Block<'_, c64> {
         let n = self.unknowns();
         let w = 2.0 * PI * f_hz;
         let g = Green::with_sets(&self.media(f_hz), &self.levels, f_hz, self.rmax, &self.sets, 1.5);
         let (zl, zc) = (c64::new(0.0, w * MU0 * 1e-3), c64::new(0.0, -1e3 / (w * EPS0)));
         // Rows are collected in the columns of the matrix, as there may be no memory for both.
-        let mut z = Mat::<c64>::zeros(n, n);
+        let mut z = self.spare.zeros(n, n);
         let rows: Vec<Mutex<&mut [c64]>> = z.as_mut().try_as_col_major_mut().unwrap().col_iter_mut().map(|c| Mutex::new(c.as_slice_mut())).collect();
         (0..self.mesh.cells.len()).into_par_iter().for_each_init(Buffers::default, |buf, a| {
             let fa = &self.forms[a];
             if fa.is_empty() {
                 return;
             }
-            let mut local = vec![c64::ZERO; fa.len() * n];
-            let mut near = self.near[a].iter().peekable();
-            for b in 0..=a {
-                let hit = near.next_if(|x| x.b == b);
-                if self.forms[b].is_empty() {
-                    continue;
-                }
-                let half = if a == b { 0.5 } else { 1.0 };
-                let base = fa.as_ptr();
-                self.interact(&g, a, b, hit, zl, zc, buf, |i, j, z| {
-                    // `i` always points into this cell's forms.
-                    let k = (i as *const Form as usize - base as usize) / std::mem::size_of::<Form>();
-                    local[k * n + j.basis] += z * half;
-                });
-            }
+            let n = self.far.upto(a);
+            let mut sums = std::mem::take(&mut buf.sums);
+            sums.clear(n, 1 + usize::from(self.mesh.cells[a].shape == Shape::Wall));
+            self.far.add(&g, a, zl.im, zc.im, &mut buf.room, &mut sums);
+            self.close(&g, a, zl, zc, buf, &mut sums);
             let c = &self.mesh.cells[a];
             let zs = self.metal(c, f_hz);
             // Edges are moved out for the thickness of copper as its current asks for, which is too
@@ -613,15 +652,13 @@ impl Solver {
                         let (x, y) = (f(i), f(j));
                         w * (x[0] * y[0] + x[1] * y[1])
                     }).sum();
-                    local[k * n + j.basis] += zs * (0.5 * s) + tight * (0.5 * i.div * j.div);
+                    sums.add(k, j.basis, zs * (0.5 * s) + tight * (0.5 * i.div * j.div));
                 }
             }
             for (k, i) in fa.iter().enumerate() {
-                let mut row = rows[i.basis].lock().unwrap();
-                for (r, l) in row.iter_mut().zip(&local[k * n..(k + 1) * n]) {
-                    *r += *l;
-                }
+                self.far.finish(a, k, zl.im, zc.im, &sums, &mut rows[i.basis].lock().unwrap());
             }
+            buf.sums = sums;
         });
         drop(rows);
         add_transpose(z.as_mut());
@@ -631,7 +668,8 @@ impl Solver {
     /// Admittance matrix over the ports (zero if elsewhere) and then the links of this region, and
     /// all currents at 1 V. Part impedances are multiplied by `lumped`.
     pub fn solve(&self, f_hz: f64, lumped: f64) -> (Mat<c64>, Mat<c64>) {
-        let mut z = self.fill(f_hz);
+        let mut held = self.fill(f_hz);
+        let mut z = held.as_mut();
         let w = 2.0 * PI * f_hz;
         for (p, group) in self.design.parts.iter().zip(&self.mesh.parts) {
             let zp = match p.element {
@@ -657,19 +695,15 @@ impl Solver {
                 rhs[(*i, p)] = c64::ONE;
             }
         }
-        self.loops.change(&mut z);
-        self.loops.gather(&mut rhs);
-        // Rows and columns scaled to a diagonal near one.
-        let scale: Vec<f64> = (0..n).map(|i| 1.0 / z[(i, i)].norm().sqrt()).collect();
-        par_columns(z.as_mut(), |j, col| col.iter_mut().zip(&scale).for_each(|(x, s)| *x *= s * scale[j]));
-        par_columns(rhs.as_mut(), |_, col| col.iter_mut().zip(&scale).for_each(|(x, s)| *x *= *s));
+        self.loops.change(z.as_mut());
+        self.loops.gather(rhs.as_mut());
         // Positive numbers compare like their bits.
         use std::sync::atomic::Ordering::Relaxed;
-        let x = (f_hz.to_bits() > self.weak.load(Relaxed)).then(|| single(&z, &rhs)).flatten().unwrap_or_else(|| {
+        let x = (f_hz.to_bits() > self.weak.load(Relaxed)).then(|| single(z.as_ref(), &rhs, &self.spare)).flatten().unwrap_or_else(|| {
             self.weak.fetch_max(f_hz.to_bits(), Relaxed);
-            double(&z, &rhs)
+            double(z.as_ref(), &rhs, &self.spare)
         });
-        let cur = self.loops.spread(&Mat::from_fn(n, np, |i, p| x[(i, p)] * scale[i]));
+        let cur = self.loops.spread(&x);
         let y = Mat::from_fn(np, np, |p, q| groups[p].iter().map(|i| cur[(*i, q)]).sum::<c64>());
         (y, cur)
     }
@@ -677,14 +711,21 @@ impl Solver {
 
 #[derive(Default)]
 struct Buffers {
+    room: Room,
+    rest: Batch,
+    fine: Batch,
+    sums: Sums,
     tmp: Vec<(P3, f64)>,
-    a: Points,
-    b: Points,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn potential(r: P3, v: &[P3]) -> (f64, P3) {
+        let (i0, i1) = Polygon::new(v).potentials(&r.map(|x| [x; near::N]));
+        (i0[0], i1.map(|x| x[0]))
+    }
     use crate::mesh::{Settings, build, regions};
     use serde_json::{Value, json};
 
@@ -734,17 +775,17 @@ mod tests {
     fn long_cells_integrate_like_many_short_ones() {
         let cell = |x: f64, y: f64, z: f64, l: f64, w: f64| Cell { shape: Shape::Rect, v: [[x, y, z], [x + l, y, z], [x + l, y + w, z], [x, y + w, z]], area: l * w, center: [x + l / 2.0, y + w / 2.0, z], layer: 0, rise: 0.0 };
         let im = Image { flip: 1.0, shift: 0.0, phi: c64::ZERO, vec: c64::ZERO };
-        let mut tmp = vec![];
+        let mut tmp = Static::default();
         for (dx, dy, dz) in [(0.0, 0.0, 0.0), (0.0, 0.1, 0.0), (1.3, 0.1, 0.0), (1.3, 0.0, 0.1), (0.9, 0.05, 0.1), (2.6, 0.0, 0.0), (1.3, 0.5, 0.0)] {
             let (o, s) = (cell(0.0, 0.0, 0.0, 2.6, 0.1), cell(dx, dy, dz, 2.6, 0.1));
             let space = f64::max(dy - 0.1, 0.0).hypot(dz);
-            let got = Solver::static_moments(&o, &s, &im, space, &mut tmp).0;
+            let got = Solver::static_moments(&o, &s, &[im], |_| space, &mut tmp)[0].0;
             let n = 104;
             let mut want = [0.0; 9];
             for (i, j) in (0..n).flat_map(|i| (0..4).map(move |j| (i, j))) {
                 let l = 2.6 / n as f64;
                 let part = cell(i as f64 * l, j as f64 * 0.025, 0.0, l, 0.025);
-                let m = Solver::static_moments(&part, &s, &im, 0.0, &mut tmp).0;
+                let m = Solver::static_moments(&part, &s, &[im], |_| 0.0, &mut tmp)[0].0;
                 let (x, y) = (part.center[0] - o.center[0], part.center[1] - o.center[1]);
                 // Positions there are relative to the short cell.
                 for (k, v) in [m[0], m[1] + x * m[0], m[2] + y * m[0], m[3], m[4], m[5] + x * m[3], m[6] + x * m[4], m[7] + y * m[3], m[8] + y * m[4]].into_iter().enumerate() {

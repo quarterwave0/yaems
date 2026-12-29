@@ -1,13 +1,20 @@
 mod antenna;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod apple;
 mod args;
 mod bessel;
 mod compute;
+#[cfg(any(target_os = "linux", windows))]
+mod cuda;
 mod dc;
 mod design;
 mod expr;
+mod factor;
 mod far;
+mod fill;
 mod gpu;
 mod green;
+mod known;
 mod line;
 mod loops;
 mod materials;
@@ -16,13 +23,16 @@ mod mesh;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod metal;
 mod mom;
+mod near;
 mod optimize;
 #[cfg(target_os = "macos")]
 mod pages;
 mod report;
 mod results;
 mod sim;
+mod product;
 mod solve;
+mod spare;
 mod stack;
 mod store;
 mod tools;

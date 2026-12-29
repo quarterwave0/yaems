@@ -59,7 +59,7 @@ Start a new session and ask for something:
 
 Two things help an agent along: full paths to design files, as relative ones start wherever the client started YAEMS, and the design guide, [docs/FORMAT.md](FORMAT.md), which `yaems format` also prints. Point it there if it gets stuck.
 
-**Threads, GPU and memory.** By default a simulation takes all processor threads and, on Apple silicon, the GPU for large boards. A solve that needs more memory than is free is refused with a message, rather than slowing the whole machine down. To cap them further:
+**Threads, GPU and memory.** By default a simulation takes all processor threads and, for large boards, the GPU: that of Apple silicon, or an NVIDIA card through its driver, with nothing else to install. A solve that needs more memory than is free is refused with a message, rather than slowing the whole machine down. To cap them further:
 
 ```
 claude mcp add --scope user yaems -e YAEMS_THREADS=4 -e YAEMS_GPU=0 -e YAEMS_MEMORY=4 -- "$PWD/yaems" mcp

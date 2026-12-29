@@ -508,9 +508,14 @@ fn gigabytes(unknowns: usize) -> f64 {
     32e-9 * (unknowns as f64).powi(2)
 }
 
-/// How many solves of `size` unknowns go side by side in `gb` of memory.
+/// GB for a whole simulation, which solves small systems at five frequencies at once.
+fn whole(unknowns: usize) -> f64 {
+    gigabytes(unknowns) * if unknowns < crate::sim::AT_ONCE { 5.0 } else { 1.0 }
+}
+
+/// How many simulations of `size` unknowns go side by side in `gb` of memory.
 fn abreast(size: usize, gb: f64) -> usize {
-    if size < SMALL { ((gb / gigabytes(size)) as usize).max(1) } else { 1 }
+    if size < SMALL { ((gb / whole(size)) as usize).max(1) } else { 1 }
 }
 
 /// Do this for each, as many side by side as solves of `size` unknowns fit in memory, or one after
@@ -521,7 +526,7 @@ fn each<T: Sync, R: Send>(list: &[T], size: usize, a: &SimArgs, one: impl Fn(&T,
     let mut out = vec![];
     for l in list.chunks(fit) {
         // Other calls may have taken the memory meanwhile.
-        let room = if l.len() > 1 { crate::compute::reserve(gigabytes(size) * l.len() as f64, &|| true).ok() } else { None };
+        let room = if l.len() > 1 { crate::compute::reserve(whole(size) * l.len() as f64, &|| true).ok() } else { None };
         out.extend(if room.is_some() { l.par_iter().map(|x| one(x, &together)).collect::<Result<Vec<R>, String>>() } else { l.iter().map(|x| one(x, a)).collect() }?);
     }
     Ok(out)
@@ -550,6 +555,7 @@ fn one(v: &Value, a: &SimArgs, detail: Option<f64>, left: f64, stop: Stop) -> Re
     let _until = crate::compute::until(Some(end));
     let across = d.shapes.iter().filter(|s| !s.cut).flat_map(|s| s.outline.polygon()).fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, p| [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])]);
     let across = (across[2] - across[0]).max(across[3] - across[1]);
+    let _rest = crate::gpu::Rest;
     let m = Model::with(d, band, fidelity, detail.unwrap_or(1.0), stop, &|s| {
         size.set(Some((s.unknowns, s.simple, s.dropped, s.rough, s.seconds, s.memory)));
         let needs = s.memory;
@@ -585,7 +591,7 @@ fn one(v: &Value, a: &SimArgs, detail: Option<f64>, left: f64, stop: Stop) -> Re
             // A finer mesh always follows at signoff, of about 1.6 times the size.
             let more = if fidelity == Fidelity::Signoff { " and up, as signoff repeats it on finer meshes until S settles" } else { "" };
             let n = crate::compute::threads();
-            let with = format!("{n} thread{}{}, up to {} GB of memory", if n == 1 { "" } else { "s" }, if crate::gpu::device().is_some_and(|d| unknowns >= d.least()) { " and the GPU" } else { "" }, num(memory.max(0.01)));
+            let with = format!("{n} thread{}{}, up to {} GB of memory", if n == 1 { "" } else { "s" }, if crate::gpu::device_for(unknowns).is_some() { " and the GPU" } else { "" }, num(memory.max(0.01)));
             let has = crate::compute::memory();
             if memory > crate::compute::ALWAYS && memory > has {
                 notes.push(format!("\nwarning: only {has:.1} GB of memory may be used now, so this would be refused"));
@@ -604,9 +610,6 @@ fn one(v: &Value, a: &SimArgs, detail: Option<f64>, left: f64, stop: Stop) -> Re
         notes.push(format!("results start at {} GHz, the lowest this layout can be simulated at", num(m.floor / 1e9)));
     }
     let s = m.sweep_until(band, stop, Some(end));
-    if let Some(d) = crate::gpu::device().filter(|d| m.unknowns >= d.least()) {
-        d.rest();
-    }
     let s = s?;
     let cut = s.err > m.tol && s.samples.len() < 120;
     // More time gives a better answer to the same question, so this one gets a handle of its own.
@@ -786,8 +789,9 @@ fn variants(l: &Loaded, a: &SimArgs, sets: &[Map<String, Value>], max_s: f64, st
     }
     let t = std::time::Instant::now();
     let size = std::sync::atomic::AtomicUsize::new(usize::MAX);
-    // Versions by their exact result.
-    let same: std::sync::Mutex<std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>> = Default::default();
+    // Versions by their result, which rounding may change a little from one time to the next.
+    type Same = (usize, crate::sim::Rational, std::collections::BTreeMap<String, String>);
+    let same = std::sync::Mutex::new(Vec::<Same>::new());
     let one = |s: &Map<String, Value>, a: &SimArgs| {
         let what: Vec<String> = s.iter().map(|(k, v)| format!("{k}={}", v.as_f64().map_or_else(|| v.as_str().unwrap_or("?").into(), num))).collect();
         let line = l.set(s).and_then(|v| {
@@ -813,7 +817,12 @@ fn variants(l: &Loaded, a: &SimArgs, sets: &[Map<String, Value>], max_s: f64, st
                         write!(line, " {good}/{} pass: {};", l.goals.len(), list.join(", ")).unwrap();
                     }
                     let what = s.iter().map(|(k, v)| format!("{k}={}", v.as_f64().map_or_else(|| v.as_str().unwrap_or("?").into(), num))).collect::<Vec<_>>().join(" ");
-                    same.lock().unwrap().entry(store::id('x', &json!([r.unknowns, r.fit]))).or_default().entry(id.clone()).or_insert(what);
+                    let mut same = same.lock().unwrap();
+                    let at = same.iter().position(|s| s.0 == r.unknowns && s.1.agrees(&r.fit)).unwrap_or_else(|| {
+                        same.push((r.unknowns, r.fit.clone(), Default::default()));
+                        same.len() - 1
+                    });
+                    same[at].2.entry(id.clone()).or_insert(what);
                     let t = overview(&r, &l.pairs);
                     write!(line, " {}", r.extremes(t[0], &l.pairs)).unwrap();
                     if let Some(x) = t.iter().find(|t| !t.reflects()) {
@@ -846,8 +855,10 @@ fn variants(l: &Loaded, a: &SimArgs, sets: &[Map<String, Value>], max_s: f64, st
         return Err("cancelled".into());
     }
     out += &lines.concat();
-    for v in same.into_inner().unwrap().values().filter(|v| v.len() > 1) {
-        write!(out, "\nwarning: exactly the same copper: {}. What differs has no effect, as when a shape lies on copper already there: cut that away first", v.values().map(String::as_str).collect::<Vec<_>>().join(" | ")).unwrap();
+    let mut twins: Vec<String> = same.into_inner().unwrap().iter().filter(|s| s.2.len() > 1).map(|s| s.2.values().map(String::as_str).collect::<Vec<_>>().join(" | ")).collect();
+    twins.sort_unstable();
+    for v in twins {
+        write!(out, "\nwarning: exactly the same copper: {v}. What differs has no effect, as when a shape lies on copper already there: cut that away first").unwrap();
     }
     Ok(out)
 }
@@ -1356,7 +1367,7 @@ mod tests {
         // Each keeps the machine busy by itself, or the first failed and none knows how large they are.
         assert!(run(SMALL).iter().chain(&run(usize::MAX)).all(|r| !r.1));
         // As many as fit, not all or none. Other tests hold memory, so this goes by a given amount.
-        assert_eq!([(SMALL - 1, 1.0), (SMALL - 1, 0.1), (1000, 1.0), (SMALL, 100.0)].map(|(n, gb)| abreast(n, gb)), [3, 1, 31, 1]);
+        assert_eq!([(SMALL - 1, 1.0), (SMALL - 1, 0.1), (1000, 1.0), (SMALL, 100.0)].map(|(n, gb)| abreast(n, gb)), [3, 1, 6, 1]);
         assert_eq!(each(&list, 10, &a, |i, _| if *i == 7 { Err("seven".into()) } else { Ok(()) }).unwrap_err(), "seven");
     }
 

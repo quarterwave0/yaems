@@ -4,8 +4,7 @@
 //! longer ones around holes and through vias. What remains are the currents of a tree of cells,
 //! which all move charge.
 use crate::mesh::Mesh;
-use faer::{Mat, c64};
-use rayon::prelude::*;
+use faer::{Mat, MatMut, c64};
 use std::collections::HashMap;
 
 /// Unknown `slot` stands for a sum of old ones, with signs. All others stay what they were.
@@ -129,8 +128,8 @@ impl Loops {
     }
 
     /// T^T b, for a matrix or right-hand sides stored by columns.
-    pub fn gather(&self, b: &mut Mat<c64>) {
-        crate::solve::par_columns(b.as_mut(), |_, col| {
+    pub fn gather(&self, b: MatMut<'_, c64>) {
+        crate::solve::par_columns(b, |_, col| {
             let new: Vec<c64> = self.0.iter().map(|l| l.sum.iter().map(|(e, s)| col[*e] * *s).sum()).collect();
             for (l, x) in self.0.iter().zip(new) {
                 col[l.slot] = x;
@@ -139,22 +138,38 @@ impl Loops {
     }
 
     /// T^T A T of a symmetric matrix, in place.
-    pub fn change(&self, a: &mut Mat<c64>) {
-        self.gather(a);
-        a.as_mut().par_row_chunks_mut(64).for_each(|mut rows| {
-            let m = rows.nrows();
-            let mut new = vec![c64::ZERO; m * self.0.len()];
-            for (l, out) in self.0.iter().zip(new.chunks_exact_mut(m)) {
+    pub fn change(&self, mut a: MatMut<'_, c64>) {
+        use rayon::prelude::*;
+        // Rows of the loops against all old unknowns. Columns of the others are done with that.
+        self.gather(a.as_mut());
+        let mut of = vec![usize::MAX; a.nrows()];
+        self.0.iter().enumerate().for_each(|(k, l)| of[l.slot] = k);
+        // Loops against loops.
+        let high = 64;
+        a.as_mut().par_row_chunks_mut(high).enumerate().for_each(|(k, mut rows)| {
+            let at: Vec<usize> = (0..rows.nrows()).filter(|i| of[k * high + i] != usize::MAX).collect();
+            if at.is_empty() {
+                return;
+            }
+            let mut new = vec![c64::ZERO; at.len() * self.0.len()];
+            for (l, out) in self.0.iter().zip(new.chunks_exact_mut(at.len())) {
                 for (e, s) in &l.sum {
-                    for (i, o) in out.iter_mut().enumerate() {
-                        *o += rows[(i, *e)] * *s;
-                    }
+                    let col = rows.as_ref().col(*e).try_as_col_major().expect("matrices are stored by columns").as_slice();
+                    out.iter_mut().zip(&at).for_each(|(o, i)| *o += col[*i] * *s);
                 }
             }
-            for (l, x) in self.0.iter().zip(new.chunks_exact(m)) {
-                for (i, x) in x.iter().enumerate() {
-                    rows[(i, l.slot)] = *x;
-                }
+            for (l, x) in self.0.iter().zip(new.chunks_exact(at.len())) {
+                at.iter().zip(x).for_each(|(i, x)| rows[(*i, l.slot)] = *x);
+            }
+        });
+        // Others against loops are the same as loops against others.
+        let (mut slots, mut others) = (vec![], vec![]);
+        for (j, col) in a.try_as_col_major_mut().expect("matrices are stored by columns").col_iter_mut().enumerate() {
+            if of[j] == usize::MAX { others.push((j, &*col.as_slice_mut())) } else { slots.push((j, col.as_slice_mut())) }
+        }
+        slots.par_chunks_mut(8).for_each(|cols| {
+            for (i, x) in &others {
+                cols.iter_mut().for_each(|(j, col)| col[*i] = x[*j]);
             }
         });
     }
@@ -178,6 +193,7 @@ impl Loops {
 mod tests {
     use super::*;
     use crate::design::Design;
+    use crate::spare::Spare;
     use crate::mesh::{Settings, build, regions};
 
     /// As many loops as there are ways around, none of which moves charge, on a board with a hole
@@ -216,10 +232,10 @@ mod tests {
         let a = Mat::from_fn(70, 70, |i, j| c64::new(if i == j { 9.0 } else { ((i * j) as f64).sin() * 0.1 }, 0.1 * (i + j) as f64 / 70.0));
         let b = Mat::from_fn(70, 2, |i, j| c64::new(i as f64, j as f64));
         let (mut a2, mut b2) = (a.clone(), b.clone());
-        l.change(&mut a2);
-        l.gather(&mut b2);
+        l.change(a2.as_mut());
+        l.gather(b2.as_mut());
         assert!((&a2 - a2.transpose()).norm_l2() < 1e-12);
-        let x = l.spread(&crate::solve::double(&a2, &b2));
+        let x = l.spread(&crate::solve::double(a2.as_ref(), &b2, &Spare::default()));
         assert!((&a * &x - &b).norm_l2() < 1e-9 * b.norm_l2());
     }
 }
