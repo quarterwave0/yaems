@@ -314,8 +314,12 @@ pub fn check(l: &Loaded, v: &Value, drawn: &Results, f: &Fab, a: &SimArgs, left:
             }
         }
     }
-    let base = solve(&[0; 3], &level)?.goals;
-    let rough = |list: &[Off]| each(list, drawn.size(), &level, |o, a| if stop() { Err("cancelled".into()) } else { Ok((*o, solve(o, a))) });
+    // The mesh of signoff is finer, so its size would not tell how many of these fit side by side.
+    let (base, size) = match run(v, &level, time(), stop)? {
+        Run::Done { r, .. } => (judge(&r)?, r.size()),
+        Run::Dry(_) => unreachable!("not a dry run"),
+    };
+    let rough = |list: &[Off]| each(list, size, &level, |o, a| if stop() { Err("cancelled".into()) } else { Ok((*o, solve(o, a))) });
     let runs = rough(&single)?;
     let mut count = runs.len() + usize::from(signoff);
     let mut take = |runs: Vec<(Off, Result<Solved, String>)>| -> Vec<Solved> {
@@ -334,41 +338,44 @@ pub fn check(l: &Loaded, v: &Value, drawn: &Results, f: &Fab, a: &SimArgs, left:
     let (alone, together) = (|g: usize| room(g, &hurt[g]), |g: usize| room(g, &most[g]));
     let far = |x: (f64, f64)| x.0 > x.1;
     let doubt = |all: &[Solved], g: usize, error: f64| suspects(&all.iter().map(|s| (s.off, s.goals[g].margin)).collect::<Vec<_>>(), error);
-    // At signoff, one after another as each is solved on several meshes: for each of these goals what
-    // may be the worst, until one is bad enough that the others, which look better, no longer matter.
-    let mut firm = |goals: Vec<usize>, all: &[Solved], error: &dyn Fn(usize) -> f64, enough: fn(&Worst) -> bool| -> Result<Vec<Solved>, String> {
-        let (mut out, mut tried): (Vec<Solved>, Vec<Off>) = (vec![], vec![]);
-        for g in goals {
-            for o in doubt(all, g, error(g)) {
-                if out.iter().any(|s| enough(&s.goals[g])) {
-                    break;
-                }
-                if tried.contains(&o) {
-                    continue;
-                }
-                let r = solve(&o, a);
-                if stop() {
-                    return Err("cancelled".into());
-                }
-                count += 1;
-                tried.push(o);
-                out.extend(take(vec![(o, r)]));
-            }
-        }
-        Ok(out)
-    };
-    // The goal that comes nearest to its limit first, and that one even if it stays far. What signoff
-    // cannot tell as drawn needs no more.
-    let mut near: Vec<usize> = (0..seen.len()).filter(|g| signoff && known(*g) && most[*g].is_some()).collect();
+    // Combinations get a verdict for each goal they bring near its limit, and in any case for the goal
+    // that comes nearest. What signoff cannot tell as drawn needs no more.
     let spare = |g: usize| together(g).0 - together(g).1;
-    near.sort_by(|a, b| spare(*a).total_cmp(&spare(*b)));
-    let some = near.iter().filter(|g| !far(together(**g))).count().max(1).min(near.len());
-    let combined = firm(near[..some].to_vec(), &mixed, &|g| together(g).1, |w| !w.holds())?;
+    let nearest = (0..seen.len()).filter(|g| known(*g) && most[*g].is_some()).min_by(|a, b| spare(*a).total_cmp(&spare(*b)));
     let of = |firmed: &[Solved], all: &[Solved], g: usize, x: (f64, f64)| worst(firmed, g, &doubt(all, g, x.1), far(x)).map(|s| (s.off, s.key.clone(), s.goals[g]));
+    let held = |combined: &[Solved], g: usize| covers(alone(g).0, together(g).0, of(combined, &mixed, g, together(g)).is_some_and(|w| w.2.holds()));
+    let (mut combined, mut firmed, mut tried): (Vec<Solved>, Vec<Solved>, Vec<Off>) = (vec![], vec![], vec![]);
+    // Round by round: for each goal the next that may be the worst, until one is bad enough that the
+    // others, which look better, no longer matter. All of a round are needed, so they go side by side.
+    loop {
+        let next = |done: &[Solved], all: &[Solved], g: usize, error: f64, enough: fn(&Worst) -> bool| {
+            if done.iter().any(|s| enough(&s.goals[g])) { None } else { doubt(all, g, error).into_iter().find(|o| !tried.contains(o)) }
+        };
+        let (mut joint, mut one): (Vec<Off>, Vec<Off>) = (vec![], vec![]);
+        for g in (0..seen.len()).filter(|g| signoff && known(*g)) {
+            let mix = if far(together(g)) && nearest != Some(g) { None } else { next(&combined, &mixed, g, together(g).1, |w| !w.holds()) };
+            // A change alone needs no verdict of its own if the combination holds and covers it. That is
+            // worth waiting for, unless at design level it does not.
+            let wait = mix.is_some() && covers(alone(g).0, together(g).0, together(g).0 > 0.0);
+            let own = if far(alone(g)) || wait || held(&combined, g) { None } else { next(&firmed, &single, g, alone(g).1, |w| w.margin < 0.0) };
+            joint.extend(mix.filter(|o| !joint.contains(o)));
+            one.extend(own.filter(|o| !one.contains(o)));
+        }
+        if joint.is_empty() && one.is_empty() {
+            break;
+        }
+        let list = [joint.clone(), one].concat();
+        let runs = crate::compute::side_by_side(&list, |o| (*o, solve(o, a)));
+        if stop() {
+            return Err("cancelled".into());
+        }
+        count += list.len();
+        tried.extend(list);
+        for s in take(runs) {
+            if joint.contains(&s.off) { combined.push(s) } else { firmed.push(s) }
+        }
+    }
     let joint: Vec<_> = (0..seen.len()).map(|g| of(&combined, &mixed, g, together(g))).collect();
-    // The others get a verdict of their own on the change that hurts most.
-    let held = |g: usize| covers(alone(g).0, together(g).0, joint[g].as_ref().is_some_and(|w| w.2.holds()));
-    let firmed = firm((0..seen.len()).filter(|g| signoff && known(*g) && !far(alone(*g)) && !held(*g)).collect(), &single, &|g| alone(g).1, |w| w.margin < 0.0)?;
 
     let labels = l.labels();
     let (mut lines, mut bad, mut close, mut both, mut loose) = (String::new(), vec![], vec![], vec![], vec![]);
@@ -394,7 +401,7 @@ pub fn check(l: &Loaded, v: &Value, drawn: &Results, f: &Fab, a: &SimArgs, left:
                 }
             } else if signoff && far(alone(g)) {
                 write!(lines, " at design level, far from the limit").unwrap();
-            } else if signoff && held(g) {
+            } else if signoff && held(&combined, g) {
                 write!(lines, " at design level, holds as the combination does").unwrap();
             } else {
                 write!(lines, " no verdict").unwrap();

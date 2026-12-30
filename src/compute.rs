@@ -143,6 +143,32 @@ fn free() -> Option<f64> {
     None
 }
 
+/// At most this many pieces of work go side by side: more finish hardly sooner.
+const ABREAST: usize = 4;
+
+/// Do this for each, a few side by side, for work that takes turns by `reserve` where memory is short.
+/// Each has a thread of its own, as separate calls have: one of rayon's that waits for memory may hold
+/// up the very work it waits for.
+pub fn side_by_side<T: Sync, R: Send>(list: &[T], one: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let most = ABREAST.min(threads() / 2).max(1);
+    // Threads set aside for this call are shared out. Else all draw on the same.
+    let own = rayon::current_thread_index().is_some();
+    let (gpu, one) = (gpu_allowed(), &one);
+    let mut out = vec![];
+    for l in list.chunks(most) {
+        if let [x] = l {
+            out.push(one(x));
+            continue;
+        }
+        let share = own.then(|| (threads() / l.len()).max(1));
+        out.extend(std::thread::scope(|s| {
+            let all: Vec<_> = l.iter().map(|x| s.spawn(move || within(share, gpu, || one(x)))).collect();
+            all.into_iter().map(|t| t.join().unwrap_or_else(|e| std::panic::resume_unwind(e)).expect("a share of the threads")).collect::<Vec<R>>()
+        }));
+    }
+    out
+}
+
 thread_local! {
     /// When the call that runs on this thread must be done.
     static UNTIL: Cell<Option<Instant>> = const { Cell::new(None) };
@@ -206,6 +232,24 @@ mod tests {
         });
         assert_eq!(most.load(SeqCst), 1);
         assert!(reserve(1e9, &|| true).is_err());
+    }
+
+    /// Each needs more than half the memory and works on many threads while the others wait for it.
+    #[test]
+    fn side_by_side_they_wait_for_memory_and_keep_to_their_share() {
+        use rayon::prelude::*;
+        let list: Vec<usize> = (0..10).collect();
+        for (most, gpu) in [(None, true), (Some(4), true), (None, false), (Some(1), false)] {
+            let all = within(most, gpu, || {
+                let n = threads();
+                side_by_side(&list, |i| {
+                    let _room = reserve(0.7 * ALWAYS.max(memory()), &|| false).unwrap_or_else(|_| panic!("fits alone"));
+                    let sum: usize = (0..64usize).into_par_iter().map(|k| { std::thread::sleep(Duration::from_micros(100)); k * usize::from(gpu_allowed() == gpu) }).sum();
+                    (*i, sum, threads() <= n)
+                })
+            });
+            assert_eq!(all.unwrap(), list.iter().map(|i| (*i, 2016, true)).collect::<Vec<_>>());
+        }
     }
 
     /// Work for one call, picked up by a thread that waits in another, once went by the other's time.
