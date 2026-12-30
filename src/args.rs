@@ -124,6 +124,7 @@ pub fn read<T: DeserializeOwned>(v: &Value) -> Result<T, String> {
 pub fn explain(k: &str, e: &str) -> String {
     let shape = SHAPES.iter().find(|s| s.0 == k).map_or(String::new(), |s| format!("; write it like {}", s.1));
     let e = if shape.is_empty() { plain(e).replace("an array of length 2", "[x, y]") } else { plain(e) };
+    let e = if k == "pairs" { e.replace("a point is [x, y]", "a pair is two ports, [1, 3]") } else { e };
     format!("{k}: {e}{shape}")
 }
 

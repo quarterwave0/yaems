@@ -1023,8 +1023,11 @@ def main():
         print("layers:", ", ".join(b.copper))
         for n in sorted(n for n in set(size) | set(pads) if n and "(no" not in n):
             print(f"{n}: {size.get(n, 0):.1f} mm of track; pads {', '.join(pads.get(n, ['none'])[:6])}{' ...' if len(pads.get(n, [])) > 6 else ''}")
+        if a.out:
+            raise SystemExit(f"nothing written to {a.out}: name the nets to import, after the board")
         return
     text = dump(convert(b, a.nets, a))
+    word = "replaced" if a.out and os.path.exists(a.out) else "wrote"
     if a.out:
         try:
             with open(a.out, "w", encoding="utf-8") as f:
@@ -1033,7 +1036,7 @@ def main():
             raise SystemExit(f"cannot write {a.out}: {e.strerror}")
     else:
         print(text, end="")
-    print("\n".join(list(dict.fromkeys(b.notes)) + ([f"wrote {a.out}; next: yaems check {a.out}"] if a.out else [])), file=sys.stderr)
+    print("\n".join(list(dict.fromkeys(b.notes)) + ([f"{word} {a.out}; next: yaems check {a.out}"] if a.out else [])), file=sys.stderr)
 
 
 if __name__ == "__main__":

@@ -65,7 +65,7 @@ Two things help an agent along: full paths to design files, as relative ones sta
 claude mcp add --scope user yaems -e YAEMS_THREADS=4 -e YAEMS_GPU=0 -e YAEMS_MEMORY=4 -- "$PWD/yaems" mcp
 ```
 
-or `"env": {"YAEMS_THREADS": "4"}` in JSON settings. `YAEMS_MEMORY` is in GB for what one server solves at a time; calls that do not fit beside each other take turns. It goes by estimates, so allow some 0.2 GB more. Within the cap, each call can ask for less with `threads` and `gpu`.
+or `"env": {"YAEMS_THREADS": "4"}` in JSON settings. `YAEMS_MEMORY` is in GB for what one server solves at a time; calls that do not fit beside each other take turns. It goes by estimates, so allow some 0.3 GB more. Within the cap, each call can ask for less with `threads` and `gpu`.
 
 ## Tools
 

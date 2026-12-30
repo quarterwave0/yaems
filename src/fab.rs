@@ -130,6 +130,8 @@ struct Solved {
     off: Off,
     key: String,
     goals: Vec<Worst>,
+    /// Why signoff stopped short of a verdict.
+    short: Option<String>,
 }
 
 /// Every way for all that varies to be off at once, by the single changes that could be solved. Which
@@ -178,6 +180,11 @@ fn worst<'a>(firmed: &'a [Solved], g: usize, need: &[Off]) -> Option<&'a Solved>
     bad.or(all.first().filter(|_| known)).copied()
 }
 
+/// Why signoff stopped before two meshes agreed, if not for having no finer one.
+fn short(r: &Results) -> Option<String> {
+    r.notes.iter().find(|n| n.starts_with("solved on one mesh only") || n.starts_with("not converged, and")).cloned()
+}
+
 /// What an answer at signoff says when this was not asked for.
 pub const UNCHECKED: &str = "factory variation not checked: this is the board exactly as drawn. Add \"vary_fab\": true to see whether it survives copper and laminate that are a little off";
 
@@ -210,7 +217,7 @@ pub fn check(l: &Loaded, v: &Value, drawn: &Results, f: &Fab, a: &SimArgs, left:
     // What is not known as drawn is not known with changes either.
     let known = |g: usize| !signoff || top[g].known();
     if !(0..seen.len()).any(known) {
-        return Ok(format!("{head}\nNO VERDICT, and nothing more solved: signoff did not converge, or ran out of time, on every goal even as drawn. Raise max_s if the warnings above say so"));
+        return Ok(format!("{head}\nNO VERDICT, and nothing more solved: as drawn, {}", short(drawn).unwrap_or("signoff did not converge within the band of any goal".into())));
     }
     let level = SimArgs { fidelity: if signoff { Some(Fidelity::Design) } else { a.fidelity }, once: true, set: None, ..a.clone() };
     let time = || left - t.elapsed().as_secs_f64();
@@ -220,7 +227,7 @@ pub fn check(l: &Loaded, v: &Value, drawn: &Results, f: &Fab, a: &SimArgs, left:
         let Run::Done { r, key, .. } = run(&v, a, time(), stop)? else { unreachable!("not a dry run") };
         l.store(&v);
         sound(&r)?;
-        Ok(Solved { off: *o, key, goals: judge(&r)? })
+        Ok(Solved { off: *o, key, goals: judge(&r)?, short: short(&r) })
     };
 
     // Copper that cannot be made needs no solver.
@@ -329,9 +336,9 @@ pub fn check(l: &Loaded, v: &Value, drawn: &Results, f: &Fab, a: &SimArgs, left:
             if own.is_some() {
                 write!(lines, " {} ({key})", w.word()).unwrap();
                 match w.word() {
+                    _ if !w.known() => loose.push(labels[*k].clone()),
                     "MISSES" => bad.push(labels[*k].clone()),
                     "holds" => {}
-                    "no verdict" | "not converged, no verdict" => loose.push(labels[*k].clone()),
                     _ => close.push(labels[*k].clone()),
                 }
             } else if signoff && need[g][1].is_empty() {
@@ -386,6 +393,11 @@ pub fn check(l: &Loaded, v: &Value, drawn: &Results, f: &Fab, a: &SimArgs, left:
     }
     for (o, e) in &open {
         write!(out, "\n{}: not solved, {e}", name(o)).unwrap();
+    }
+    for s in firmed.iter().chain(&combined).filter(|s| s.goals.iter().any(|w| !w.known())) {
+        if let Some(e) = &s.short {
+            write!(out, "\n{}: {e}", name(&s.off)).unwrap();
+        }
     }
     write!(out, "\n+- is what the mesh leaves open. {count} more solves took {} s, on top of {} s for the board as drawn", num(t.elapsed().as_secs_f64()), num(drawn.seconds)).unwrap();
     Ok(out)
@@ -567,19 +579,19 @@ mod tests {
         assert!(suspects(vec![(thin, 5.3, 0.5), (thick, 5.4, 0.5)]).is_empty());
         // One that looks better may be known less well, on the slope of a filter, or not at all.
         assert_eq!(suspects(vec![(thin, 0.4, 0.3), (thick, 0.6, 2.5), ([1, 0, 0], f64::NAN, 0.5)]), [thick, [1, 0, 0]]);
-        let at = |off: Off, m: f64| Solved { off, key: String::new(), goals: vec![Worst { firm: true, ..w(m) }] };
+        let at = |off: Off, m: f64| Solved { off, key: String::new(), goals: vec![Worst { firm: true, ..w(m) }], short: None };
         let pick = |l: &[Solved]| worst(l, 0, &[thin, thick]).map(|s| (s.off, s.goals[0].word()));
         assert_eq!(pick(&[at(thin, 0.96), at(thick, -0.09)]), Some((thick, "TOO CLOSE TO CALL")));
         assert_eq!(pick(&[at(thin, 0.96), at(thick, 0.7)]), Some((thick, "holds")));
         assert_eq!((pick(&[at(thin, 0.96)]), pick(&[at(thin, -0.96)])), (None, Some((thin, "MISSES"))));
         // No verdict matters to a goal that needs one, not to one far from its limit or on another change.
-        let open = |off: Off| [Solved { off, key: String::new(), goals: vec![w(3.0)] }];
-        assert_eq!(pick(&open(thin)), Some((thin, "no verdict")));
+        let open = |off: Off| [Solved { off, key: String::new(), goals: vec![w(3.0)], short: None }];
+        assert_eq!(pick(&open(thin)), Some((thin, "solved on one mesh only, no verdict")));
         assert!(pick(&open([1, 0, 0])).is_none() && worst(&open(thin), 0, &[]).is_none());
         // Nor may it hide a miss, or what holds for another goal stand in for the worst.
-        assert_eq!(pick(&[at(thick, -0.96), Solved { off: thin, key: String::new(), goals: vec![w(-3.0)] }]), Some((thick, "MISSES")));
+        assert_eq!(pick(&[at(thick, -0.96), Solved { off: thin, key: String::new(), goals: vec![w(-3.0)], short: None }]), Some((thick, "MISSES")));
         assert!(worst(&[at(thin, 0.96)], 0, &[]).is_none() && worst(&[at(thin, -0.96)], 0, &[]).is_some());
-        assert_eq!([w(1.0), Worst { firm: true, ..w(0.4) }, Worst { firm: true, ..w(-0.4) }, Worst { firm: true, ..w(0.6) }, Worst { firm: true, ..w(-0.6) }].map(|w| w.word()), ["no verdict", "TOO CLOSE TO CALL", "TOO CLOSE TO CALL", "holds", "MISSES"]);
+        assert_eq!([w(1.0), Worst { firm: true, ..w(0.4) }, Worst { firm: true, ..w(-0.4) }, Worst { firm: true, ..w(0.6) }, Worst { firm: true, ..w(-0.6) }].map(|w| w.word()), ["solved on one mesh only, no verdict", "TOO CLOSE TO CALL", "TOO CLOSE TO CALL", "holds", "MISSES"]);
         assert_eq!(Worst { firm: true, settled: false, ..w(9.0) }.word(), "not converged, no verdict");
     }
 

@@ -18,7 +18,7 @@ pub fn threads() -> usize {
 }
 
 /// A setting from the environment; empty is as good as not set.
-fn setting(name: &str) -> Option<String> {
+pub fn setting(name: &str) -> Option<String> {
     std::env::var(name).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
 }
 
@@ -36,6 +36,9 @@ pub fn gpu_wanted() -> Option<bool> {
 pub fn limit() -> Result<(), String> {
     if let Some(v) = setting("YAEMS_MEMORY").filter(|v| !v.parse::<f64>().is_ok_and(|n| n > 0.0)) {
         return Err(format!("YAEMS_MEMORY is \"{v}\"; give the GB that may be used as a plain number, like 4"));
+    }
+    if let Some(v) = setting("YAEMS_CACHE_MB").filter(|v| v.parse::<u64>().is_err()) {
+        return Err(format!("YAEMS_CACHE_MB is \"{v}\"; give the MB that results may take on disk as a whole number, like 1000"));
     }
     if gpu_wanted().is_none() {
         return Err("YAEMS_GPU is 0 to do without the GPU, or 1".into());

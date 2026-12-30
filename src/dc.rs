@@ -520,10 +520,15 @@ fn combine(nets: &[Net], ends: &[Terminal], r: &dyn Fn(usize, usize) -> f64) -> 
     Ok(out)
 }
 
+/// How far off copper a point may be, in mm, and still count as on it.
+const ON: f64 = 0.01;
+
 /// The net of the copper at a point: what is drawn there goes before a pour or plane around it.
 fn net_at(d: &Design, layer: usize, p: P2) -> Option<String> {
-    let on = |pour: bool| d.shapes.iter().filter(move |s| s.layer == layer && !s.cut && !s.tie && s.pour.is_some() == pour).filter(|s| inside(&s.outline.polygon(), p)).find_map(|s| s.net.clone());
-    let via = || d.vias.iter().find(|v| v.span.0 <= layer && layer <= v.span.1 && dist(v.at, p) <= v.pad / 2.0).and_then(|v| v.net.clone());
+    // Points often lie on the very end of a trace.
+    let holds = |s: &design::Shape| { let o = s.outline.polygon(); inside(&o, p) || design::edge_distance(&o, p) < ON };
+    let on = |pour: bool| d.shapes.iter().filter(move |s| s.layer == layer && !s.cut && !s.tie && s.pour.is_some() == pour).filter(|s| holds(s)).find_map(|s| s.net.clone());
+    let via = || d.vias.iter().find(|v| v.span.0 <= layer && layer <= v.span.1 && dist(v.at, p) < v.pad / 2.0 + ON).and_then(|v| v.net.clone());
     on(false).or_else(via).or_else(|| on(true)).or_else(|| d.stack.plane_net(layer).map(str::to_owned))
 }
 
@@ -594,14 +599,18 @@ fn read_terminals(d: &Design, a: &Args, p: &Params, scale: f64) -> Result<Vec<Te
     Ok(out)
 }
 
-/// Solve what the `dc` section of a design asks for.
-/// Mistakes in the `dc` of a design that need no solving to see.
+/// Mistakes in the `dc` of a design that need no solving to see, if there are none in its copper.
 pub fn check(v: &Value) -> Result<(), String> {
-    let a: Args = args::read(&v["dc"])?;
-    read_terminals(&Design::parse(v)?, &a, &design::resolve_params(v.get("params"))?, design::scale_of(v)?).map(|_| ())
+    if Design::parse(v)?.problems().0.is_empty() { work(v, true, &|| false).map(|_| ()) } else { Ok(()) }
 }
 
+/// Solve what the `dc` section of a design asks for.
 pub fn analyze(v: &Value, stop: &(dyn Fn() -> bool + Sync)) -> Result<Report, String> {
+    work(v, false, stop)
+}
+
+/// `look` ends it before anything is solved.
+fn work(v: &Value, look: bool, stop: &(dyn Fn() -> bool + Sync)) -> Result<Report, String> {
     let cancelled = || if stop() { Err("cancelled".to_string()) } else { Ok(()) };
     let scale = design::scale_of(v)?;
     let d = Design::parse(v)?;
@@ -644,7 +653,7 @@ pub fn analyze(v: &Value, stop: &(dyn Fn() -> bool + Sync)) -> Result<Report, St
     let pieces = pieces(&d, (lo, hi), 1.0 / warm)?;
     let find = |layer: usize, at: P2| pieces.iter().enumerate().filter(|p| p.1.layer == layer).map(|(i, p)| (p.off(at), i)).min_by(|a, b| a.0.total_cmp(&b.0));
     let on = |layer: usize, at: P2, what: &str| match find(layer, at) {
-        Some((off, i)) if off < 0.01 => Ok(i),
+        Some((off, i)) if off < ON => Ok(i),
         Some((off, _)) => Err(format!("{what} at {} is not on copper of {}; the nearest is {} away", d.unit.at(at), d.stack.name(layer), d.unit.len(off))),
         None => Err(format!("{what}: there is no copper on {}", d.stack.name(layer))),
     };
@@ -766,6 +775,9 @@ pub fn analyze(v: &Value, stop: &(dyn Fn() -> bool + Sync)) -> Result<Report, St
             }
             shorts.push([a, b]);
         }
+    }
+    if look {
+        return Ok(out);
     }
     for [a, b] in shorts {
         let (a, b) = (root(&mut one, a), root(&mut one, b));
@@ -1306,6 +1318,25 @@ mod tests {
         };
         fails(json!([[52,29],[52,23]]), Value::Null, "terminals[1]: the points in at are on different nets, 5V and GND");
         fails(json!([52,29]), json!([52,29]), "both on net 5V");
+        // At the very ends of traces too, and before anything is solved.
+        let rail = |at: Value, back: Value, more: Value| {
+            let mut d = json!({"stackup": [{"copper":"top"},{"er":4.3,"h":0.2},{"copper":"bot"}],
+                "copper": [{"layer":"top","net":"5V","path":[[0,0],[20,0]],"width":1}, {"layer":"top","net":"GND","path":[[0,3],[20,3]],"width":1}],
+                "dc": {"terminals": [{"name":"IN","layer":"top","at":[0,0],"return":[0,3],"v":5}, {"name":"LOAD","layer":"top","at":at,"return":back,"a":1}]}});
+            d["dc"].as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            (check(&d).err().unwrap_or_default(), analyze(&d, &|| false).err().unwrap_or_default())
+        };
+        for (at, back, more, want) in [
+            (json!([20, 0]), json!([20, 3]), json!({}), ""),
+            (json!([20, 0]), json!([10, 0.5]), json!({}), "both on net 5V"),
+            (json!([[20, 0], [20, 3]]), Value::Null, json!({}), "different nets, 5V and GND"),
+            (json!([20, 1]), json!([20, 3]), json!({}), "LOAD at (20, 1) is not on copper of top"),
+            (json!([20, 0]), json!([20, 3]), json!({"temp_c": 400}), "temp_c must be"),
+            (json!([0.1, 0]), json!([20, 3]), json!({}), "overlap"),
+        ] {
+            let (a, b) = rail(at, back, more);
+            assert!(a == b && (want.is_empty() && a.is_empty() || !want.is_empty() && a.contains(want)), "{want}: {a} | {b}");
+        }
     }
 
     /// What a verdict on the drop may say, and copper that a glance would miss.

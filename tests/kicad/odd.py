@@ -217,6 +217,11 @@ def options_that_cannot_be_meant():
             r = subprocess.run([sys.executable, ROOT / "importers/kicad.py", pcb, "S", *args], capture_output=True, text=True, encoding="utf-8")
             assert r.returncode and want in r.stderr and "Traceback" not in r.stderr and "make sense" not in r.stderr, (args, r.stderr)
         assert open(pcb, encoding="utf-8").read() == text
+        # A file that goes is named, and none is promised without nets.
+        out = os.path.join(tmp, "x.json")
+        for args, want in ((["-o", out], "nothing written"), (["S", "-o", out], "wrote"), (["S", "-o", out], "replaced")):
+            r = subprocess.run([sys.executable, ROOT / "importers/kicad.py", pcb, *args], capture_output=True, text=True, encoding="utf-8")
+            assert want in r.stderr and bool(r.returncode) == (want == "nothing written"), (args, r.stderr)
 
 
 for name, f in tests.items():

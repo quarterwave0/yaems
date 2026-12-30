@@ -88,7 +88,7 @@ static WRITTEN: AtomicU64 = AtomicU64::new(0);
 /// has not yet, or has written a good part of the limit since.
 pub fn tidy() {
     static LOOKED: AtomicBool = AtomicBool::new(false);
-    let most = std::env::var("YAEMS_CACHE_MB").ok().and_then(|m| m.parse().ok()).unwrap_or(1000u64).saturating_mul(1_000_000);
+    let most = crate::compute::setting("YAEMS_CACHE_MB").and_then(|m| m.parse().ok()).unwrap_or(1000u64).saturating_mul(1_000_000);
     if !LOOKED.swap(true, Relaxed) || WRITTEN.load(Relaxed) > most / 10 {
         WRITTEN.store(0, Relaxed);
         prune(most);

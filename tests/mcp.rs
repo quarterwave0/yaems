@@ -374,6 +374,23 @@ fn the_command_line_says_what_is_wrong() {
     assert!(!ok && e.contains("runs into plane"), "{e}");
     let (ok, o, _) = run(&["check", "a.json"], "");
     assert!(ok && o.contains("\nsimulation: "), "{o}");
+    // What it lacks, goals out of its band, and arguments around a design with mistakes of their own.
+    let mut look = |args: Value, want: &str| {
+        std::fs::write(dir.join("c.json"), args.to_string()).unwrap();
+        let (ok, o, e) = run(&["check", "c.json"], "");
+        assert!((o + &e).contains(want) && ok == want.starts_with(' '), "{want}: {e}");
+    };
+    let with = |k: &str, v: Value| { let mut d = d.clone(); d[k] = v; d };
+    look(with("ports", json!([])), " for lack of ports");
+    look({ let mut d = d.clone(); d.as_object_mut().unwrap().remove("sweep"); d }, " for lack of a band");
+    look(with("goals", json!([{"s":"S11","from_ghz":7,"to_ghz":8,"max_db":-10}])), " would not be checked: S11");
+    look(json!({"design": "a.json", "set": {"L": 5}}), " unknowns");
+    look(json!({"design": "a.json", "vary": ["L"]}), " already simulated");
+    look(json!({"design": "a.json", "vary": ["Q"]}), "no param \"Q\"");
+    look(json!({"design": "a.json", "golas": []}), "unknown field `golas`");
+    look(json!({"design": "a.json", "goals": [{"s":"S99","max_db":-10}]}), "S99");
+    let (ok, _, e) = run(&["simulate"], &with("ports", json!([])).to_string());
+    assert!(!ok && e.contains("no ports"), "{e}");
     // Files: whole paths, a word when one is replaced, no hidden ones, and the band asked for.
     let query = |a: Value| run(&["query"], &a.to_string());
     let (ok, o, e) = query(json!({"result": r, "export": "x.s4p", "from_ghz": 1.5, "to_ghz": 2, "points": 3}));

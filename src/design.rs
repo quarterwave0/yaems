@@ -989,7 +989,8 @@ fn via(c: &Ctx, stack: &Stack, v: RawVia) -> Result<Vec<Via>, String> {
                 let n = (dx.hypot(dy) / pitch - 1e-9).ceil().max(1.0);
                 let step = dx.hypot(dy) / n;
                 if step < drill {
-                    return Err(format!("the holes overlap: they are {step:.3} mm apart and {drill} mm wide; make pitch larger than drill, by 0.2 mm or more"));
+                    let unit = Unit::of(c.scale);
+                    return Err(format!("the holes overlap: they are {} apart and {} wide; make pitch larger than drill, by {} or more", unit.len(step), unit.len(drill), unit.len(0.2)));
                 }
                 if pts.len() as f64 + n > 10_000.0 {
                     return Err("too many vias; check pitch".into());
@@ -1190,12 +1191,10 @@ fn spacing(a: &[Vec<P2>], b: &[Vec<P2>]) -> f64 {
 }
 
 pub fn check(path: &str, as_json: bool) -> Result<String, String> {
-    let mut given = read(path)?;
-    // Arguments for a tool, with the design inside.
-    if given.get("copper").is_none() && let Some(d) = given.get_mut("design").map(Value::take) {
-        given = if let Value::String(p) = d { read(&p)? } else { d };
-    }
-    let v = crate::tools::bare(&given)?;
+    let given = read(path)?;
+    // Or arguments for a tool, with the design inside.
+    let call = if given.get("copper").is_none() && given.get("design").is_some() { given } else { json!({"design": given}) };
+    let v = crate::tools::bare(&call["design"])?;
     let d = Design::parse(&v)?;
     if as_json && !d.made.is_empty() {
         return Err("--json gives the copper as drawn; take widen out first".into());
@@ -1233,13 +1232,12 @@ pub fn check(path: &str, as_json: bool) -> Result<String, String> {
     }
     let mut out = format!("ok: {} copper layers, {} shapes over {} x {}, {} vias, {} ports, {} parts", names.len(), d.shapes.len(), d.unit.bare((hi[0] - lo[0]).max(0.0)), d.unit.len((hi[1] - lo[1]).max(0.0)), d.vias.len(), d.ports.len(), d.parts.len());
     // What would stop a simulation is a mistake too, and only shows when it is prepared.
-    let more = if d.ports.is_empty() { String::new() } else { crate::tools::prepare(&given).map_err(|e| format!("cannot be simulated: {e}"))? };
-    if more.is_empty() {
-        for w in warnings {
-            out += &format!("\nwarning: {w}");
-        }
-    } else {
+    let more = crate::tools::prepare(&call)?;
+    if !more.is_empty() {
         out += &format!("\nsimulation: {more}");
+    }
+    for w in warnings.iter().filter(|w| !more.contains(*w)) {
+        out += &format!("\nwarning: {w}");
     }
     Ok(out)
 }

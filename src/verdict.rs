@@ -105,7 +105,7 @@ impl Worst {
 
     pub fn word(&self) -> &'static str {
         if !self.firm {
-            "no verdict"
+            "solved on one mesh only, no verdict"
         } else if !self.settled {
             "not converged, no verdict"
         } else if self.margin.abs() <= self.error {

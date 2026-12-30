@@ -92,7 +92,7 @@ Touching shapes on one layer connect. Different nets touching is an error, excep
 **query**, on a result handle `r_...`
 - `s`: traces by the names goals use. `at_ghz`: list of frequencies; or `from_ghz`, `to_ghz`, `points`. `format`: `db`, `db_deg`, or `z` for input impedance.
 - `goals`, `pairs`: checked against the stored result.
-- `export`: path of a Touchstone file, columns in order of port id, `points` frequencies (default 401) from `from_ghz` to `to_ghz` (default the whole band). A file of that name is replaced, and the answer says so. A path ending in `.json` gets the design instead, with its present params; `result` may then also be a design handle `d_...`, which adds goals and pairs; a result does not know them.
+- `export`: path of a Touchstone file, columns in order of port id, `points` frequencies (default 401) from `from_ghz` to `to_ghz` (default the whole band). A file of that name is replaced, and the answer says so. Where ports differ in `z0`, S in the file is referred to 50 ohm, as the format has one impedance for all, and the answer says so. A path ending in `.json` gets the design instead, with its present params; `result` may then also be a design handle `d_...`, which adds goals and pairs; a result does not know them.
 - `pattern`: `at_ghz` with `port`, or with `drive` `[[port, amplitude, degrees], ...]`, each port once; `phi` planes (default 0 and 90), `step` in degrees, `export` to a CSV file.
 
 **dc**, voltage drop with steady current. Needs no ports and no sweep. `set` is one object here, not a list.

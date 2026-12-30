@@ -712,7 +712,7 @@ impl Results {
                         let z = self.zin(*f, *i);
                         write!(out, "\t{:.1}{:+.1}j", z.re, z.im)
                     }
-                    ("z", _) => return Err("format z needs reflections such as S11".into()),
+                    ("z", _) => return Err("format z is the impedance at a single port, so ask for S11, S22 and so on".into()),
                     _ => return Err("format is db, db_deg or z".into()),
                 }.unwrap();
             }
@@ -725,18 +725,25 @@ impl Results {
         Ok(out)
     }
 
+    /// Whether all ports have the same z0.
+    pub fn alike(&self) -> bool {
+        self.ports.iter().all(|p| p.1 == self.ports[0].1)
+    }
+
     pub fn touchstone(&self, points: usize, band: (f64, f64)) -> String {
         let n = self.ports.len();
         // Readers number the columns, so go by port id whatever the order in the design.
         let mut order: Vec<usize> = (0..n).collect();
         order.sort_by_key(|i| self.ports[*i].0);
-        let same = self.ports.iter().all(|p| p.1 == self.ports[0].1);
         let mut out = format!("! YAEMS {} from {}, fidelity {}\n! ports in order: {:?}\n", env!("CARGO_PKG_VERSION"), self.design, self.fidelity, order.iter().map(|i| self.ports[*i].0).collect::<Vec<_>>());
         for w in self.convergence().iter().chain(&self.notes) {
             writeln!(out, "! {}", w.replace('\n', " ")).unwrap();
         }
         // Version 1 files hold one reference impedance, so renormalize when ports differ.
-        let r0 = if same { self.ports[0].1 } else { 50.0 };
+        let r0 = if self.alike() { self.ports[0].1 } else { 50.0 };
+        if !self.alike() {
+            writeln!(out, "! z0 of the ports: {}; S is referred to 50 ohm at all of them", order.iter().map(|i| self.ports[*i].1.to_string()).collect::<Vec<_>>().join(", ")).unwrap();
+        }
         writeln!(out, "# Hz S RI R {r0}").unwrap();
         let grid: Vec<f64> = if band.0 == band.1 { vec![band.0] } else { (0..points).map(|i| band.0 + (band.1 - band.0) * i as f64 / (points - 1) as f64).collect() };
         for f in grid {
@@ -882,7 +889,9 @@ mod tests {
         let g = (45.0 - 50.0) / 95.0;
         let want = g * (1.0 - 0.25) / (1.0 - g * g * 0.25);
         assert!((m[0].re - want).abs() < 1e-12, "{} {want}", m[0].re);
-        assert!(r.touchstone(1, r.band).contains("# Hz S RI R 45"));
+        assert!(r.touchstone(1, r.band).contains("# Hz S RI R 45") && !r.touchstone(1, r.band).contains("z0 of the ports"));
+        let mixed = Results { ports: vec![(1, 45.0), (2, 45.0), (3, 45.0), (4, 60.0)], ..r };
+        assert!(mixed.touchstone(1, mixed.band).contains("! z0 of the ports: 45, 45, 45, 60; S is referred to 50 ohm at all of them\n# Hz S RI R 50"));
     }
 
     /// A small true shift in a band narrower than the shifts that are tried.
