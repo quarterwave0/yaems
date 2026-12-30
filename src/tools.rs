@@ -681,7 +681,7 @@ fn simulate_with(mut a: SimArgs, stop: Stop) -> ToolResult {
             let params = if now.json.get("params").is_some() { format!("\n{}", now.params()) } else { String::new() };
             match run(&v, &a, max_s, stop).map_err(|e| format!("design {id}: {e}"))? {
                 Run::Dry(s) => {
-                    let more = if vary.is_none() { "" } else if a.fidelity == Some(Fidelity::Signoff) { "\nvary_fab adds up to 7 solves at design level and mostly 1 to 6 at signoff, each about as long as this one" } else { "\nvary_fab adds up to 9 solves, each about as long" };
+                    let more = if vary.is_none() { "" } else if a.fidelity == Some(Fidelity::Signoff) { "\nvary_fab adds up to 15 solves at design level and mostly 1 to 8 at signoff, each about as long as this one" } else { "\nvary_fab adds up to 14 solves, each about as long" };
                     Ok(format!("design {id}: {s}{params}{more}"))
                 }
                 Run::Done { r, key, cached } => {

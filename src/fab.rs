@@ -8,8 +8,6 @@ use crate::sim::Fidelity;
 use crate::{args, store};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use faer::c64;
-use std::collections::BTreeMap;
 use std::fmt::Write;
 
 /// The argument: `true`, or amounts in place of the defaults. 0 leaves one out.
@@ -228,86 +226,47 @@ struct Solved {
     off: Off,
     key: String,
     goals: Vec<Worst>,
-    /// For each goal, what it limits at some frequencies of its band.
-    seen: Vec<Vec<c64>>,
 }
 
-/// S at frequencies across the band of a goal; or efficiency or gain, as a real number.
-fn sample(r: &Results, g: &Goal, pairs: &[[u32; 2]]) -> Result<Vec<c64>, String> {
-    let (a, b) = r.clip(g.from_ghz, g.to_ghz)?;
-    let t = r.trace(&g.s, pairs)?;
-    (0..=20).map(|i| a + (b - a) * f64::from(i) / 20.0).map(|f| match t {
-        Trace::Far(..) => Ok(c64::new(r.margin(&Goal { from_ghz: Some(f / 1e9), to_ghz: Some(f / 1e9), ..g.clone() }, pairs)?.1, 0.0)),
-        _ => Ok(r.value(&r.matrix(f), t, pairs)),
-    }).collect()
-}
-
-/// For each goal the combination that looks worst and the room it leaves, if what the changes do to S
-/// adds up at each frequency. Worst values alone would not do: a notch suffers whichever way it moves,
-/// but not from two changes that cancel.
-fn predict(goals: &[&Goal], drawn: &[Vec<c64>], single: &[Solved]) -> Vec<(Off, f64)> {
-    // Ways to be off that were solved, for each of the three; none if it does not vary.
+/// Every way for all that varies to be off at once, by the single changes that could be solved. Which
+/// is worst cannot be told from single changes: they add up in S only while they turn its phase
+/// little, and a filter whose passband moves is past that.
+fn mixes(single: &[Off]) -> Vec<Off> {
     let ways = [0, 1, 2].map(|k| {
-        let l: Vec<i8> = single.iter().map(|s| s.off[k]).filter(|o| *o != 0).collect();
+        let l: Vec<i8> = single.iter().map(|o| o[k]).filter(|o| *o != 0).collect();
         if l.is_empty() { vec![0] } else { l }
     });
-    let all: Vec<Off> = ways[0].iter().flat_map(|a| ways[1].iter().map(move |b| (*a, *b))).flat_map(|(a, b)| ways[2].iter().map(move |c| [a, b, *c])).collect();
-    goals.iter().enumerate().map(|(n, g)| {
-        let room = |o: &Off| (0..drawn[n].len()).map(|i| {
-            let d = drawn[n][i];
-            let v = single.iter().filter(|s| (0..3).any(|k| s.off[k] != 0 && s.off[k] == o[k])).fold(d, |v, s| v + s.seen[n][i] - d);
-            let v = if g.s.starts_with('S') { results::db(v) } else { v.re };
-            g.max_db.map_or(f64::MAX, |m| m - v).min(g.min_db.or(g.min_pct).map_or(f64::MAX, |m| v - m))
-        }).fold(f64::MAX, f64::min);
-        all.iter().map(|o| (*o, room(o))).min_by(|a, b| a.1.total_cmp(&b.1)).unwrap()
-    }).collect()
+    let all = ways[0].iter().flat_map(|a| ways[1].iter().map(move |b| (*a, *b))).flat_map(|(a, b)| ways[2].iter().map(move |c| [a, b, *c]));
+    all.filter(|o| o.iter().filter(|k| **k != 0).count() > 1).collect()
 }
 
-/// Whether a goal stays far from its limit at design level, with one thing off and with all: by more
-/// than the mesh leaves open.
-fn is_far(alone: f64, together: f64, error: f64) -> bool {
-    alone.min(together) > error
-}
-
-/// Whether the combination predicted to be worst, once it holds at signoff, settles single changes too.
-/// Only if at design level none of them leaves less room. S is about linear in the changes, so |S| is
-/// largest with all of them at an end; but it can be smallest with one alone, where two would cancel.
+/// Whether the combination that is worst at design level, once it holds at signoff, settles single
+/// changes too. Only if at design level none of them leaves less room, as one alone does where two
+/// would cancel.
 fn covers(alone: f64, together: f64, holds: bool) -> bool {
     holds && alone >= together
 }
 
-/// Of single changes and the room each leaves at design level, those that may be the worst at signoff:
-/// the first, and whatever the error of the mesh cannot tell from it, if that comes near the limit too.
-fn suspects(single: &[(Off, f64)], error: f64) -> Vec<Off> {
-    let least = single.iter().map(|x| x.1).fold(f64::MAX, f64::min);
-    single.iter().filter(|x| x.1 == least || x.1 <= error && x.1 - least <= error).map(|x| x.0).collect()
+/// Of single changes, or of combinations, and the room each leaves at design level, those that may be
+/// the worst at signoff: the first, and whatever the error of the mesh cannot tell from it, if that
+/// comes near the limit too. For 60 of 65 goals on 15 boards the first of all eight combinations was
+/// the worst at signoff too, or within 0.01 dB of it. Among the others was the match of an antenna,
+/// which may slip off either side: there another left 0.5 dB less.
+fn suspects(all: &[(Off, f64)], error: f64) -> Vec<Off> {
+    let mut all = all.to_vec();
+    all.sort_by(|a, b| a.1.total_cmp(&b.1));
+    all.iter().filter(|x| x.1 == all[0].1 || x.1 <= error && x.1 - all[0].1 <= error).map(|x| x.0).collect()
 }
 
-/// The change at signoff that a goal is judged by, whichever goal it was solved for: the worst, or else
-/// any where it does not hold. That all hold is known only once each of `need` was solved and settled.
-fn worst<'a>(firmed: &'a [Solved], g: usize, need: &[Off]) -> Option<&'a Solved> {
-    let mut all: Vec<&Solved> = firmed.iter().collect();
+/// The change, or combination, at signoff that a goal is judged by, whichever goal it was solved for:
+/// the worst, or else any where it does not hold. That all hold is known only once each of `need` was
+/// solved and settled. Where signoff gave no verdict, that counts against a goal only if it needs one:
+/// not if it is `far` from its limit, nor if this was solved for another.
+fn worst<'a>(firmed: &'a [Solved], g: usize, need: &[Off], far: bool) -> Option<&'a Solved> {
+    let mut all: Vec<&Solved> = firmed.iter().filter(|s| s.goals[g].firm && s.goals[g].settled || !far && need.contains(&s.off)).collect();
     all.sort_by(|a, b| a.goals[g].margin.total_cmp(&b.goals[g].margin));
     let known = need.iter().all(|o| all.iter().any(|s| s.off == *o));
     all.iter().find(|s| s.goals[g].margin < 0.0 || !s.goals[g].holds()).or(all.first().filter(|_| known)).copied()
-}
-
-/// At most this many combinations are solved.
-const MOST: usize = 3;
-
-/// The combinations worth solving, by the least room beyond the error of the mesh, and those that
-/// came close too but are one too many. The first is always solved.
-fn choose(want: &[(Off, f64)], drawn: &[Worst]) -> (Vec<Off>, Vec<Off>) {
-    let mut all: BTreeMap<Off, f64> = BTreeMap::new();
-    for ((o, room), d) in want.iter().zip(drawn).filter(|x| x.0.0.iter().filter(|k| **k != 0).count() > 1) {
-        let e = all.entry(*o).or_insert(f64::MAX);
-        *e = e.min(room - d.error);
-    }
-    let mut all: Vec<(Off, f64)> = all.into_iter().collect();
-    all.sort_by(|a, b| a.1.total_cmp(&b.1));
-    let close = all.iter().filter(|x| x.1 <= 0.0).count().max(1).min(all.len());
-    let list: Vec<Off> = all[..close].iter().map(|x| x.0).collect();
-    (list[..close.min(MOST)].to_vec(), list[close.min(MOST)..].to_vec())
 }
 
 /// What an answer at signoff says when this was not asked for.
@@ -318,7 +277,6 @@ pub fn check(l: &Loaded, v: &Value, drawn: &Results, f: &Fab, a: &SimArgs, left:
     let ranges = Ranges::new(f, v)?;
     let head = format!("\nfactory variation, a range check and not a yield figure: {}", ranges.text);
     let seen: Vec<usize> = (0..l.goals.len()).filter(|k| drawn.covers(&l.goals[*k])).collect();
-    let goals: Vec<&Goal> = seen.iter().map(|k| &l.goals[*k]).collect();
     let judge = |r: &Results| seen.iter().map(|k| Worst::new(r, &l.goals[*k], &l.pairs)).collect::<Result<Vec<_>, _>>();
     if seen.is_empty() {
         return Ok(format!("{head}\nskipped: no goal lies in the simulated band"));
@@ -340,7 +298,7 @@ pub fn check(l: &Loaded, v: &Value, drawn: &Results, f: &Fab, a: &SimArgs, left:
         // Goals and pairs go with the handle, for a closer look.
         let Run::Done { r, key, .. } = run(&v, a, time(), stop)? else { unreachable!("not a dry run") };
         l.store(&v);
-        Ok(Solved { off: *o, key, goals: judge(&r)?, seen: goals.iter().map(|g| sample(&r, g, &l.pairs)).collect::<Result<_, _>>()? })
+        Ok(Solved { off: *o, key, goals: judge(&r)? })
     };
 
     // Copper that cannot be made needs no solver.
@@ -356,45 +314,61 @@ pub fn check(l: &Loaded, v: &Value, drawn: &Results, f: &Fab, a: &SimArgs, left:
             }
         }
     }
-    let base = solve(&[0; 3], &level)?;
-    let runs = each(&single, drawn.size(), &level, |o, a| if stop() { Err("cancelled".into()) } else { Ok((*o, solve(o, a))) })?;
+    let base = solve(&[0; 3], &level)?.goals;
+    let rough = |list: &[Off]| each(list, drawn.size(), &level, |o, a| if stop() { Err("cancelled".into()) } else { Ok((*o, solve(o, a))) });
+    let runs = rough(&single)?;
     let mut count = runs.len() + usize::from(signoff);
     let mut take = |runs: Vec<(Off, Result<Solved, String>)>| -> Vec<Solved> {
         runs.into_iter().filter_map(|(o, r)| r.map_err(|e| open.push((o, e))).ok()).collect()
     };
     let single = take(runs);
-    let want = predict(&goals, &base.seen, &single);
-    let base = base.goals;
-    let (list, skipped) = choose(&want, &base);
-    // One after another: at signoff each is solved on several meshes.
-    let mut firm = |list: Vec<Off>| -> Result<Vec<Solved>, String> {
-        let mut out = vec![];
-        for o in list {
-            let r = solve(&o, if signoff { a } else { &level });
-            if stop() {
-                return Err("cancelled".into());
+    let runs = rough(&mixes(&single.iter().map(|s| s.off).collect::<Vec<_>>()))?;
+    count += runs.len();
+    let mixed = take(runs);
+    let least = |all: &[Solved], g: usize| all.iter().min_by(|a, b| a.goals[g].margin.total_cmp(&b.goals[g].margin)).map(|s| (s.off, s.key.clone(), s.goals[g]));
+    let hurt: Vec<_> = (0..seen.len()).map(|g| least(&single, g)).collect();
+    let most: Vec<_> = (0..seen.len()).map(|g| least(&mixed, g)).collect();
+    // The room at design level and what the mesh leaves open, more on the slope of a filter than where
+    // it was drawn to be. With the first above the second a goal is far from its limit.
+    let room = |g: usize, w: &Option<(Off, String, Worst)>| w.as_ref().map_or((f64::MAX, 0.0), |w| (w.2.margin, w.2.error.max(base[g].error)));
+    let (alone, together) = (|g: usize| room(g, &hurt[g]), |g: usize| room(g, &most[g]));
+    let far = |x: (f64, f64)| x.0 > x.1;
+    let doubt = |all: &[Solved], g: usize, error: f64| suspects(&all.iter().map(|s| (s.off, s.goals[g].margin)).collect::<Vec<_>>(), error);
+    // At signoff, one after another as each is solved on several meshes: for each of these goals what
+    // may be the worst, until one is bad enough that the others, which look better, no longer matter.
+    let mut firm = |goals: Vec<usize>, all: &[Solved], error: &dyn Fn(usize) -> f64, enough: fn(&Worst) -> bool| -> Result<Vec<Solved>, String> {
+        let (mut out, mut tried): (Vec<Solved>, Vec<Off>) = (vec![], vec![]);
+        for g in goals {
+            for o in doubt(all, g, error(g)) {
+                if out.iter().any(|s| enough(&s.goals[g])) {
+                    break;
+                }
+                if tried.contains(&o) {
+                    continue;
+                }
+                let r = solve(&o, a);
+                if stop() {
+                    return Err("cancelled".into());
+                }
+                count += 1;
+                tried.push(o);
+                out.extend(take(vec![(o, r)]));
             }
-            count += 1;
-            out.extend(take(vec![(o, r)]));
         }
         Ok(out)
     };
-    let combined = firm(list)?;
-    let least = |all: &[Solved], g: usize| all.iter().min_by(|a, b| a.goals[g].margin.total_cmp(&b.goals[g].margin)).map(|s| (s.off, s.key.clone(), s.goals[g]));
-    let hurt: Vec<_> = (0..seen.len()).map(|g| least(&single, g)).collect();
+    // The goal that comes nearest to its limit first, and that one even if it stays far. What signoff
+    // cannot tell as drawn needs no more.
+    let mut near: Vec<usize> = (0..seen.len()).filter(|g| signoff && known(*g) && most[*g].is_some()).collect();
+    let spare = |g: usize| together(g).0 - together(g).1;
+    near.sort_by(|a, b| spare(*a).total_cmp(&spare(*b)));
+    let some = near.iter().filter(|g| !far(together(**g))).count().max(1).min(near.len());
+    let combined = firm(near[..some].to_vec(), &mixed, &|g| together(g).1, |w| !w.holds())?;
+    let of = |firmed: &[Solved], all: &[Solved], g: usize, x: (f64, f64)| worst(firmed, g, &doubt(all, g, x.1), far(x)).map(|s| (s.off, s.key.clone(), s.goals[g]));
+    let joint: Vec<_> = (0..seen.len()).map(|g| of(&combined, &mixed, g, together(g))).collect();
     // The others get a verdict of their own on the change that hurts most.
-    let alone = |g: usize| hurt[g].as_ref().map_or(f64::MAX, |h| h.2.margin);
-    let far = |g: usize| is_far(alone(g), want[g].1, base[g].error);
-    let held = |g: usize| covers(alone(g), want[g].1, combined.iter().find(|c| c.off == want[g].0).is_some_and(|c| c.goals[g].holds()));
-    let mut ask: Vec<Off> = vec![];
-    for g in (0..seen.len()).filter(|g| signoff && known(*g) && !far(*g) && !held(*g)) {
-        for o in suspects(&single.iter().map(|s| (s.off, s.goals[g].margin)).collect::<Vec<_>>(), base[g].error) {
-            if !ask.contains(&o) {
-                ask.push(o);
-            }
-        }
-    }
-    let firmed = firm(ask)?;
+    let held = |g: usize| covers(alone(g).0, together(g).0, joint[g].as_ref().is_some_and(|w| w.2.holds()));
+    let firmed = firm((0..seen.len()).filter(|g| signoff && known(*g) && !far(alone(*g)) && !held(*g)).collect(), &single, &|g| alone(g).1, |w| w.margin < 0.0)?;
 
     let labels = l.labels();
     let (mut lines, mut bad, mut close, mut both, mut loose) = (String::new(), vec![], vec![], vec![], vec![]);
@@ -407,8 +381,7 @@ pub fn check(l: &Loaded, v: &Value, drawn: &Results, f: &Fab, a: &SimArgs, left:
             loose.push(labels[*k].clone());
             continue;
         }
-        let own = worst(&firmed, g, &suspects(&single.iter().map(|s| (s.off, s.goals[g].margin)).collect::<Vec<_>>(), base[g].error)).map(|s| (s.off, s.key.clone(), s.goals[g]));
-        let combo = least(&combined, g);
+        let own = of(&firmed, &single, g, alone(g));
         if let Some((o, key, w)) = own.clone().or(hurt[g].clone()) {
             write!(lines, "; one change, {}: {}", name(&o), w.text()).unwrap();
             if own.is_some() {
@@ -419,7 +392,7 @@ pub fn check(l: &Loaded, v: &Value, drawn: &Results, f: &Fab, a: &SimArgs, left:
                     "no verdict" | "not converged, no verdict" => loose.push(labels[*k].clone()),
                     _ => close.push(labels[*k].clone()),
                 }
-            } else if signoff && far(g) {
+            } else if signoff && far(alone(g)) {
                 write!(lines, " at design level, far from the limit").unwrap();
             } else if signoff && held(g) {
                 write!(lines, " at design level, holds as the combination does").unwrap();
@@ -428,11 +401,18 @@ pub fn check(l: &Loaded, v: &Value, drawn: &Results, f: &Fab, a: &SimArgs, left:
                 loose.push(labels[*k].clone());
             }
         }
-        if let Some((o, key, w)) = combo {
-            write!(lines, "; worst combination tried, {}: {} {} ({key})", name(&o), w.text(), w.word()).unwrap();
-            if w.firm && !w.holds() {
+        let Some((o, key, rough)) = &most[g] else { continue };
+        if !signoff {
+            write!(lines, "; worst combination, {}: {} no verdict ({key})", name(o), rough.text()).unwrap();
+            continue;
+        }
+        if let Some((o, key, w)) = &joint[g] {
+            write!(lines, "; worst combination, {}: {} {} ({key})", name(o), w.text(), w.word()).unwrap();
+            if !w.holds() {
                 both.push(format!("{} {}", labels[*k], w.word()));
             }
+        } else {
+            write!(lines, "; worst combination, {}: {} at design level, {}", name(o), rough.text(), if far(together(g)) { "far from the limit" } else { "no verdict" }).unwrap();
         }
     }
     let mut verdict = if !broken.is_empty() || !bad.is_empty() {
@@ -447,10 +427,10 @@ pub fn check(l: &Loaded, v: &Value, drawn: &Results, f: &Fab, a: &SimArgs, left:
     } else if !close.is_empty() {
         format!("TOO CLOSE TO CALL with one change at a time: {}", close.join(", "))
     } else {
-        "all goals hold with one change at a time".into()
+        format!("all goals hold with one change at a time{}", if both.is_empty() && !mixed.is_empty() { ", and with all of them at once whichever way each is off" } else { "" })
     };
     if !both.is_empty() {
-        write!(verdict, "; worst combination tried: {}", both.join(", ")).unwrap();
+        write!(verdict, "; worst combination: {}", both.join(", ")).unwrap();
     }
     let mut out = format!("{head}\n{verdict}{lines}");
     for (o, e) in &broken {
@@ -459,10 +439,7 @@ pub fn check(l: &Loaded, v: &Value, drawn: &Results, f: &Fab, a: &SimArgs, left:
     for (o, e) in &open {
         write!(out, "\n{}: not solved, {e}", name(o)).unwrap();
     }
-    if !skipped.is_empty() {
-        write!(out, "\nleft out, though they may come close too: {}", skipped.iter().map(name).collect::<Vec<_>>().join("; ")).unwrap();
-    }
-    write!(out, "\n+- is what the mesh leaves open. Combinations are picked from changes one at a time, so another may be worse. {count} more solves took {} s, on top of {} s for the board as drawn", num(t.elapsed().as_secs_f64()), num(drawn.seconds)).unwrap();
+    write!(out, "\n+- is what the mesh leaves open. {count} more solves took {} s, on top of {} s for the board as drawn", num(t.elapsed().as_secs_f64()), num(drawn.seconds)).unwrap();
     Ok(out)
 }
 
@@ -557,6 +534,20 @@ mod tests {
         assert!(run(-20.0, "sketch").contains("skipped: goals are missed even as drawn"));
     }
 
+    /// Three changes at once move the passband of this filter so far that their sum in S, by which
+    /// combinations were once picked, pointed to one that loses 0.2 dB less.
+    #[test]
+    fn the_worst_combination_is_solved_not_guessed() {
+        let (v, l) = (board("hairpin"), json!([{"s":"S21","from_ghz":2.4,"to_ghz":2.4835,"min_db":-3}]));
+        let g: Goal = serde_json::from_value(l[0].clone()).unwrap();
+        let r = Ranges::new(&Fab::default(), &v).unwrap();
+        let ends = || [-1, 1].into_iter();
+        let all = ends().flat_map(|a| ends().flat_map(move |b| ends().map(move |c| [a, b, c])));
+        let (o, loss) = all.map(|o| (o, solve(&r.apply(&v, &o).unwrap()).margin(&g, &[]).unwrap().1)).min_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+        let out = ask(&json!({"design": v, "goals": l, "vary_fab": true})).unwrap();
+        assert!(out.contains(&format!("worst combination, {}: {loss:.2} +-", name(&o))) && out.contains("14 more solves"), "{} {loss}: {out}", name(&o));
+    }
+
     /// An agent that does not ask is told so, once all else is well.
     #[test]
     fn signoff_says_what_was_not_checked() {
@@ -601,41 +592,28 @@ mod tests {
     #[test]
     fn combinations_go_by_goal() {
         let w = |margin: f64| Worst { margin, value: 0.0, error: 0.5, firm: false, settled: true };
-        // A dip that every change moves: high er and wide copper down, thick laminate up. The limit holds
-        // at both ends of the band, so the worst is what adds up to one side.
-        let g: Goal = serde_json::from_value(json!({"s": "S11", "max_db": -10})).unwrap();
-        let dip = |at: f64| vec![(0..=20).map(|i| c64::new(0.0, 0.02 * (f64::from(i) - 10.0 - at))).collect::<Vec<_>>()];
-        let one = |k: usize, by: i8, at: f64| { let mut off = [0; 3]; off[k] = by; Solved { off, key: String::new(), goals: vec![], seen: dip(at) } };
-        let single = [one(0, 1, -1.0), one(0, -1, 1.0), one(1, 1, -4.0), one(1, -1, 3.9), one(2, 1, 2.0), one(2, -1, -2.1)];
-        let want = predict(&[&g], &dip(0.0), &single);
-        assert!(want[0].0 == [1, 1, -1] && (want[0].1 - (-10.0 - 20.0 * (0.02 * 17.1f64).log10())).abs() < 1e-9, "{want:?}");
-        // What was not solved, or does not vary, stays out.
-        assert_eq!(predict(&[&g], &dip(0.0), &single[1..4])[0].0, [-1, -1, 0]);
-        // A passband that either of two changes all but closes, while both together open it again: every
-        // combination holds, and only the single change tells.
-        let g: Goal = serde_json::from_value(json!({"s": "S21", "min_db": -6})).unwrap();
-        let flat = |x: f64| vec![vec![c64::new(x, 0.0); 21]];
-        let one = |k: usize, by: i8, x: f64| { let mut off = [0; 3]; off[k] = by; Solved { off, key: String::new(), goals: vec![], seen: flat(x) } };
-        let want = predict(&[&g], &flat(1.0), &[one(0, 1, 1.9), one(0, -1, 0.1), one(1, 1, 1.9), one(1, -1, 0.1)]);
-        let (together, alone) = (want[0].1, 20.0 * 0.1f64.log10() + 6.0);
-        assert!(together > 4.0 && alone < -13.0, "{want:?}");
-        assert!(!is_far(alone, together, 0.5) && !covers(alone, together, true));
-        assert!(is_far(5.0, together, 0.5) && covers(5.0, together, true) && !covers(5.0, together, false) && !is_far(5.0, 0.4, 0.5));
+        // All that varies at once, each at either end; what could not be solved alone stays out.
+        let six = [[-1, 0, 0], [1, 0, 0], [0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1]];
+        let all = mixes(&six);
+        assert!(all.len() == 8 && all.iter().all(|o| o.iter().all(|k| *k != 0)) && all[0] == [-1, -1, -1] && all[7] == [1, 1, 1], "{all:?}");
+        assert_eq!(mixes(&six[1..4]), [[1, -1, 0], [1, 1, 0]]);
+        assert_eq!((mixes(&six[..2]), mixes(&[])), (vec![], vec![]));
+        // One change alone may leave less room than any combination, where two would cancel.
+        assert!(!covers(-13.0, 4.0, true) && covers(5.0, 4.0, true) && !covers(5.0, 4.0, false));
         // Two changes too alike for the usual mesh to rank: both are solved, and the one that looked
         // better may be the one that comes too close.
         let (thin, thick) = ([0, 0, -1], [0, 0, 1]);
         assert_eq!(suspects(&[(thin, 0.3), (thick, 0.4), ([1, 0, 0], 2.0)], 0.5), [thin, thick]);
         assert_eq!(suspects(&[(thin, 5.3), (thick, 5.4)], 0.5), [thin]);
-        let at = |off: Off, m: f64| Solved { off, key: String::new(), goals: vec![Worst { firm: true, ..w(m) }], seen: vec![] };
-        let pick = |l: &[Solved]| worst(l, 0, &[thin, thick]).map(|s| (s.off, s.goals[0].word()));
+        let at = |off: Off, m: f64| Solved { off, key: String::new(), goals: vec![Worst { firm: true, ..w(m) }] };
+        let pick = |l: &[Solved]| worst(l, 0, &[thin, thick], false).map(|s| (s.off, s.goals[0].word()));
         assert_eq!(pick(&[at(thin, 0.96), at(thick, -0.09)]), Some((thick, "TOO CLOSE TO CALL")));
         assert_eq!(pick(&[at(thin, 0.96), at(thick, 0.7)]), Some((thick, "holds")));
         assert_eq!((pick(&[at(thin, 0.96)]), pick(&[at(thin, -0.96)])), (None, Some((thin, "MISSES"))));
-        let drawn = [w(3.0), w(3.0)];
-        // Far from any limit one is solved all the same; of many close ones three, and the rest is named.
-        assert_eq!(choose(&[([1, 1, 1], 5.0), ([1, 1, -1], 4.0)], &drawn), (vec![[1, 1, -1]], vec![]));
-        let many = [([1, 1, 1], 0.1), ([1, 1, -1], 0.0), ([1, -1, 1], -1.0), ([-1, 1, 1], 0.2), ([0, 0, 1], -9.0)];
-        assert_eq!(choose(&many, &[w(1.0); 5]), (vec![[1, -1, 1], [1, 1, -1], [1, 1, 1]], vec![[-1, 1, 1]]));
+        // No verdict matters to a goal that needs one, not to one far from its limit or on another change.
+        let open = |off: Off| [Solved { off, key: String::new(), goals: vec![w(3.0)] }];
+        assert_eq!(pick(&open(thin)), Some((thin, "no verdict")));
+        assert!(pick(&open([1, 0, 0])).is_none() && worst(&open(thin), 0, &[thin], true).is_none());
         assert_eq!([w(1.0), Worst { firm: true, ..w(0.4) }, Worst { firm: true, ..w(-0.4) }, Worst { firm: true, ..w(0.6) }, Worst { firm: true, ..w(-0.6) }].map(|w| w.word()), ["no verdict", "TOO CLOSE TO CALL", "TOO CLOSE TO CALL", "holds", "MISSES"]);
         assert_eq!(Worst { firm: true, settled: false, ..w(9.0) }.word(), "not converged, no verdict");
     }
