@@ -315,6 +315,19 @@ mod tests {
             let runs: usize = out.split(" after ").nth(1).and_then(|l| l.split(' ').next()?.parse().ok()).unwrap();
             assert!(runs <= 25, "{out}");
         }
+        // A line beside a resonator, whose notch lies between the points of the search: that no width
+        // helps must show, and an unused param must stay as it is.
+        let line = json!({"params": {"w": 1.07, "LC": 20, "no": 3}, "stackup": [{"copper":"top"},{"er":3.66,"tand":0.0037,"h":0.508},{"copper":"gnd","plane":true}],
+            "copper": [{"layer":"top","net":"A","path":[[0,0],[30,0]],"width":"w"},{"layer":"top","net":"B","path":[[5,1.2],["5+LC",1.2]],"width":0.6}],
+            "ports": [{"id":1,"at":[0,0],"layer":"top","ref":"gnd"},{"id":2,"at":[30,0],"layer":"top","ref":"gnd"}], "sweep": {"from_ghz":1,"to_ghz":6}, "goals": [{"s":"S21","min_db":-1.5}]});
+        let ask = |a| crate::tools::call("optimize", &a, &|| false).unwrap().unwrap();
+        let out = ask(json!({"design": line, "vary": {"LC": [17, 21]}}));
+        assert!(!out.contains("already met") && out.contains("goals: 0/1 pass"), "{out}");
+        let out = ask(json!({"design": line, "vary": {"no": [2, 4], "w": [1.05, 1.09]}}));
+        assert!(!out.contains("no 3 ->") && out.contains("no effect at all"), "{out}");
+        // Out of time, what was found so far still comes back.
+        let out = ask(json!({"design": "examples/hairpin.json", "vary": ["arm", "s12", "s23", "t"], "goals": [{"s":"S21","from_ghz":2.4,"to_ghz":2.4835,"min_db":-2}], "max_s": 0.7}));
+        assert!(out.contains("max_s") && out.contains("result r_") && !out.contains("out of reach"), "{out}");
         let e = crate::tools::call("optimize", &json!({"design": "tests/boards/stub_notch/design.json", "vary": ["ytip"], "goals": [{"s":"S11","max_db":-10}]}), &|| false).unwrap().unwrap_err();
         assert!(e.contains("ytip is the expression"), "{e}");
     }

@@ -14,7 +14,7 @@
       "packageArguments": [{"type": "positional", "value": "mcp"}],
       "environmentVariables": [
         {"name": "YAEMS_THREADS", "description": "Most processor threads to use", "isRequired": false},
-        {"name": "YAEMS_MEMORY", "description": "Most memory for a solve, GB", "isRequired": false},
+        {"name": "YAEMS_MEMORY", "description": "Most memory for all solves together, GB", "isRequired": false},
         {"name": "YAEMS_GPU", "description": "0 to do without the GPU", "isRequired": false}
       ]
     }

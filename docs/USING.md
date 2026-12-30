@@ -15,9 +15,9 @@ That is an antenna tuned too high (shortened here):
 
 ```
 result r_db811f82, design d_2476d7ad | 5.2 to 6.4 GHz, design, 920 unknowns, 9 points
-goals: 1/2 pass
+goals: 1/2 pass, 1 of these by less than this mesh may be off: confirm with fidelity signoff
 S11 5.76-5.84 GHz <= -10 dB: FAIL worst -3.27 at 5.76
-Eff1 5.76-5.84 GHz >= 65 %: PASS worst 65.9 at 5.76
+Eff1 5.76-5.84 GHz >= 65 %: PASS worst 65.9 at 5.76, but this mesh may be off by 1.4
 to fix: optimize {"design": "d_2476d7ad", "vary": [params that matter]}
 ```
 
@@ -65,7 +65,7 @@ Two things help an agent along: full paths to design files, as relative ones sta
 claude mcp add --scope user yaems -e YAEMS_THREADS=4 -e YAEMS_GPU=0 -e YAEMS_MEMORY=4 -- "$PWD/yaems" mcp
 ```
 
-or `"env": {"YAEMS_THREADS": "4"}` in JSON settings. `YAEMS_MEMORY` is in GB for what one server solves at a time; calls that do not fit beside each other take turns. It goes by estimates, so allow some 0.3 GB more, and 1 to 2 GB on boards with signal vias through planes. Within the cap, each call can ask for less with `threads` and `gpu`.
+or `"env": {"YAEMS_THREADS": "4"}` in JSON settings. `YAEMS_MEMORY` is in GB for what one server solves at a time; calls that do not fit beside each other take turns. It goes by estimates, so allow some 0.2 GB more. Within the cap, each call can ask for less with `threads` and `gpu`.
 
 ## Tools
 
@@ -79,7 +79,7 @@ or `"env": {"YAEMS_THREADS": "4"}` in JSON settings. `YAEMS_MEMORY` is in GB for
 
 Three levels of `fidelity`: `sketch` to explore, `design` by default, and `signoff`, which refines the mesh until the result settles and states the error that is left.
 
-Designs are plain JSON with named params. `yaems <tool> --help` lists the arguments, `yaems check board.json` finds mistakes. A filter or an antenna takes seconds, a dense board minutes. `"dry_run": true` estimates time and memory first, and `max_s` (default 120) refuses what would take longer.
+Designs are plain JSON with named params. `yaems <tool> --help` lists the arguments, `yaems check board.json` finds mistakes. In scripts, the exit code tells whether there was an answer, not whether goals were met. A filter or an antenna takes seconds, a dense board minutes. `"dry_run": true` estimates time and memory first, and `max_s` (default 120) refuses what would take longer.
 
 ## What it is for, and what not
 
@@ -153,7 +153,7 @@ The last two are what `dry_run` says beforehand; it was within a third of the ti
 
 ## Files it keeps
 
-Results are cached in `~/.cache/yaems` (`%LOCALAPPDATA%\yaems` on Windows, or wherever `YAEMS_CACHE` points) and kept under 1 GB. YAEMS itself sends nothing anywhere. To remove it, delete that folder and the program, and run `claude mcp remove --scope user yaems`.
+Results are cached in `~/.cache/yaems` (`%LOCALAPPDATA%\yaems` on Windows, or wherever `YAEMS_CACHE` points) and kept under 1 GB, or `YAEMS_CACHE_MB`. The oldest results go first; designs stay. YAEMS itself sends nothing anywhere. To remove it, delete that folder and the program, and run `claude mcp remove --scope user yaems`.
 
 ## Development
 

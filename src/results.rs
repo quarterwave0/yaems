@@ -450,8 +450,9 @@ impl Results {
             write!(out, ", mostly a shift of {:+.2}% in frequency", 100.0 * c.shift).unwrap();
         }
         // The ports may do more to S than the mesh.
-        let ports = self.notes.iter().any(|n| n.starts_with(THICK) || n.starts_with("result creates power"));
         let error = c.error().max(self.err);
+        let thick = |n: &String| n.starts_with(THICK) && n.split("up to about ").nth(1).and_then(|t| t.split(' ').next()?.parse().ok()).is_none_or(|e: f64| e > error);
+        let ports = self.notes.iter().any(|n| thick(n) || n.starts_with("result creates power"));
         write!(out, ". {} good to about {:.2$}", if ports { "The ports are worse than the mesh, see the warning; by the mesh alone S would be" } else { "S is" }, error, if error < 0.1 { 3 } else { 2 }).unwrap();
         if c.steep.0 > 0.5 * error {
             write!(out, ", mostly as 0.1% in frequency makes {:.3} at {} GHz", c.steep.0, at_ghz(c.steep.1)).unwrap();
@@ -826,6 +827,26 @@ mod tests {
         }
         // Where it was solved, too much must show.
         assert!(with([0.001, 0.0, 0.0, 0.01]).excess().is_some_and(|x| x.1 == 1e9 && (x.2 - 3.0).abs() < 1e-9));
+    }
+
+    /// A notch much narrower than the steps of the search, seen by the solver from its slope alone.
+    #[test]
+    fn the_worst_point_is_found_between_the_steps() {
+        for (f0, q) in [(1.23456e9, 200.0), (2.3e9, 5000.0), (4.0e9, 40000.0)] {
+            let s = |f: f64| c64::new(1.0, 0.0) - 0.9 / c64::new(1.0, 2.0 * q * (f / f0 - 1.0));
+            let fs: Vec<f64> = [1e9, 2e9, 3e9, 6e9, 1e10].into_iter().chain([-3.0, 1.5, 4.0].map(|k| f0 * (1.0 + k / 2.0 / q))).collect();
+            let ys: Vec<Vec<c64>> = fs.iter().map(|f| vec![s(*f)]).collect();
+            let r = Results { band: (1e9, 1e10), ports: vec![(1, 50.0)], fit: Rational::fit(&fs, &ys), samples: fs.clone(), ..four_port() };
+            let g = Goal { s: "S11".into(), from_ghz: None, to_ghz: None, max_db: None, min_db: Some(-3.0), min_pct: None, toward: None };
+            let (room, v, f) = r.margin(&g, &[]).unwrap();
+            assert!((v + 20.0).abs() < 0.01 && (room + 17.0).abs() < 0.01 && (f / f0 - 1.0).abs() < 1e-3 / q.sqrt(), "{f0}: {v} at {f}");
+            assert!(r.goal(&g, &[]).unwrap().1 == Verdict::Fail);
+        }
+    }
+
+    #[test]
+    fn frequencies_keep_their_digits() {
+        assert_eq!([2.4835e9, 1e6, 60e9, 77.123456e9, 0.0].map(ghz), ["2.4835", "0.001", "60", "77.1235", "0"]);
     }
 
     #[test]

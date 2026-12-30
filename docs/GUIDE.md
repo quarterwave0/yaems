@@ -34,9 +34,9 @@ with ground beside it: w 0.1607, gap 0.15 -> Z0 50.0 ohm +-0.1% | ...
 ```
 ```
 goals: 2/3 pass
-S21 0.1-2 GHz >= -1.5 dB: PASS worst -0.62 at 1.008
-S11 0.1-2 GHz <= -12 dB: FAIL worst -10.39 at 0.8942
-S21 4.8-6 GHz <= -30 dB: PASS worst -59.40 at 6
+S21 0.1-2 GHz >= -1.5 dB: PASS worst -0.62 at 1.009
+S11 0.1-2 GHz <= -12 dB: FAIL worst -10.39 at 0.8937
+S21 4.8-6 GHz <= -30 dB: PASS worst -59.39 at 6
 ```
 
 Let it look for better values, here within bounds:
@@ -45,8 +45,8 @@ Let it look for better values, here within bounds:
 echo '{"design": "examples/lowpass.json", "vary": {"c1": [0.5, 3], "l1": [1.5, 6], "c2": [1, 5]}}' | ./yaems optimize
 ```
 ```
-c1 1.5 -> 1.11, c2 2.7 -> 1.998, l1 3.3 -> 3.895 after 5 simulations
-margin per +1%: c1 S21[-2] +0.01 S11 -0.11 S21[4.8-] +0.35; c2 ... S11 -0.18 ...; l1 ... S11 +0.25 ...
+c1 1.5 -> 1.11, c2 2.7 -> 1.998, l1 3.3 -> 3.892 after 5 simulations
+margin per +1%: c1 S21[-2] +0.01 S11 -0.11 S21[4.8-] +0.35; c2 ... S11 -0.18 ...; l1 ... S11 +0.24 ...
 goals: 3/3 pass
 ```
 
@@ -56,9 +56,9 @@ Nobody sells 1.998 pF, so compare values that exist, all in one call:
 echo '{"design": "examples/lowpass.json", "set": [{"c1": 1.1, "l1": 3.9, "c2": 2.0}, {"c1": 1.2, "l1": 3.9, "c2": 2.0}, {"c1": 1.2, "l1": 3.9, "c2": 2.2}]}' | ./yaems simulate
 ```
 ```
-c1=1.1 c2=2 l1=3.9 d_2fecc66a r_d17c0705: 3/3 pass: S21[-2] -0.5 at 2 ok, S11 -18.1 at 0.8144 ok, S21[4.8-] -46.3 at 4.8 ok; ...
-c1=1.2 c2=2 l1=3.9 d_03070d58 r_ec328193: 3/3 pass: S21[-2] -0.6 at 2 ok, S11 -17.3 at 0.7821 ok, S21[4.8-] -48.7 at 4.8 ok; ...
-c1=1.2 c2=2.2 l1=3.9 d_42c3f3f0 r_7ee4ce4a: 3/3 pass: S21[-2] -0.6 at 2 ok, S11 -16.0 at 0.8258 ok, S21[4.8-] -51.0 at 4.8 ok; ...
+c1=1.1 c2=2 l1=3.9 d_2fecc66a r_a19222a2: 3/3 pass: S21[-2] -0.5 at 2 ok, S11 -18.1 at 0.8154 ok, S21[4.8-] -46.3 at 4.8 ok; ...
+c1=1.2 c2=2 l1=3.9 d_03070d58 r_0e748c7c: 3/3 pass: S21[-2] -0.6 at 2 ok, S11 -17.3 at 0.7831 ok, S21[4.8-] -48.9 at 4.8 ok; ...
+c1=1.2 c2=2.2 l1=3.9 d_42c3f3f0 r_9f405ff2: 3/3 pass: S21[-2] -0.6 at 2 ok, S11 -16.0 at 0.8256 ok, S21[4.8-] -50.9 at 4.8 ok; ...
 ```
 
 All three pass. The parts are ideal here apart from the `q` of the coils, so real ones will stop less at high frequency.
@@ -99,9 +99,9 @@ The via warning stays: the ground vias at the socket still carry over 1.2 A each
 
 ## Save what you found
 
-Any result can be written out as Touchstone, or its design as a file with the params filled in. Here the first row of the comparison above; put in the `r_...` handle you got:
+Any result can be written out as Touchstone, and any design as a file with the params filled in. Here the first row of the comparison above; put in the `r_...` and `d_...` handles you got:
 
 ```
-echo '{"result": "r_d17c0705", "export": "lowpass.s2p"}' | ./yaems query
-echo '{"result": "r_d17c0705", "export": "tuned.json"}' | ./yaems query
+echo '{"result": "r_a19222a2", "export": "lowpass.s2p"}' | ./yaems query
+echo '{"result": "d_2fecc66a", "export": "tuned.json"}' | ./yaems query
 ```

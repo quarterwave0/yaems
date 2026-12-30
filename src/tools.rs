@@ -600,7 +600,7 @@ fn one(v: &Value, a: &SimArgs, detail: Option<f64>, left: f64, stop: Stop) -> Re
     let across = (across[2] - across[0]).max(across[3] - across[1]);
     let _rest = crate::gpu::Rest;
     let low = |floor: f64| format!("results start at {} GHz, the lowest this layout can be simulated at", num(floor / 1e9));
-    let thick = |port: f64| format!("{} radiate: S is good to about {port:.2} at {} GHz", results::THICK, num(band.1 / 1e9));
+    let thick = |port: f64| format!("{} radiate, and shift S by up to about {port:.2} at {} GHz", results::THICK, num(band.1 / 1e9));
     let m = Model::with(d, band, fidelity, detail.unwrap_or(1.0), stop, &|s| {
         if s.floor > band.1 {
             return Err(format!("this layout cannot be simulated below {} GHz; its details are too small for such long waves", num(s.floor / 1e9)));
@@ -650,12 +650,12 @@ fn one(v: &Value, a: &SimArgs, detail: Option<f64>, left: f64, stop: Stop) -> Re
             // A finer mesh always follows at signoff, of about 1.6 times the size.
             let more = if fidelity == Fidelity::Signoff { " and up, as signoff repeats it on finer meshes until S settles" } else { "" };
             let n = crate::compute::threads();
-            let with = format!("{n} thread{}{}, up to {} GB of memory", if n == 1 { "" } else { "s" }, if crate::gpu::device_for(unknowns).is_some() { " and the GPU" } else { "" }, num(memory.max(0.01)));
+            let with = format!("{n} thread{}{}, up to {} GB of memory", if n == 1 { "" } else { "s" }, if crate::gpu::device_for(unknowns).is_some() { " and the GPU" } else { "" }, about(memory.max(0.01)));
             let has = crate::compute::memory();
             if memory > crate::compute::ALWAYS && memory > has {
                 notes.push(format!("\nwarning: only {has:.1} GB of memory may be used now{}, so this would be refused", if crate::compute::capped() { ", as YAEMS_MEMORY says" } else { "" }));
             }
-            return Ok(Run::Dry(format!("valid: {unknowns} unknowns, about {} s{more}, with {with}{}", num(if fidelity == Fidelity::Signoff { 3.5 * seconds } else { seconds }.max(0.1)), notes.concat())));
+            return Ok(Run::Dry(format!("valid: {unknowns} unknowns, about {} s{more}, with {with}{}", about(if fidelity == Fidelity::Signoff { 3.5 * seconds } else { seconds }.max(0.1)), notes.concat())));
         }
     }
     let gb = size.get().map_or(0.0, |s| s.5);
@@ -812,7 +812,7 @@ fn full_report(l: &Loaded, r: &Results, key: &str, id: &str, cached: bool, param
             if r.doubt(&l.goals) {
                 rest += ", but do not trust that: see the warnings";
             } else if near > 0 {
-                write!(rest, ", {near} by less than this mesh may be off: confirm with fidelity signoff").unwrap();
+                write!(rest, ", {near} of these by less than this mesh may be off: confirm with fidelity signoff").unwrap();
             }
             write!(out, "\ngoals: {good}/{} pass{rest}{lines}", l.goals.len()).unwrap();
         }
@@ -1465,6 +1465,12 @@ fn dc(args: &Value, stop: Stop) -> ToolResult {
     Ok(format!("design {id}, {} s{params}\n{text}", num((t.elapsed().as_secs_f64() * 100.0).ceil() / 100.0)))
 }
 
+/// Two figures, for what is only an estimate.
+fn about(v: f64) -> String {
+    let k = 10f64.powi(v.abs().max(1e-300).log10().floor() as i32 - 1);
+    num((v / k).round() * k)
+}
+
 /// Four significant figures without trailing zeros.
 pub fn num(v: f64) -> String {
     if v == 0.0 || !v.is_finite() {
@@ -1493,6 +1499,59 @@ mod tests {
         let id = out.split("L=9 ").nth(1).unwrap().split(' ').next().unwrap().to_owned();
         let out = call("simulate", &json!({"design": id, "from_ghz": 2, "to_ghz": 3, "fidelity": "sketch"}), &|| false).unwrap().unwrap();
         assert!(out.contains("goals: 1/2 pass, 1 not checked") && out.contains("S21 3.5-4 GHz: not checked"), "{out}");
+    }
+
+    /// A coil and a capacitor to ground, so sharp that a sweep from 10 MHz to 10 GHz once passed by.
+    #[test]
+    fn sharp_resonances_are_not_passed_by() {
+        let d = json!({"stackup": [{"copper":"top"},{"er":3.66,"tand":0.0037,"h":0.508},{"copper":"gnd","plane":true}],
+            "copper": [{"layer":"top","net":"A","path":[[0,0],[30,0]],"width":1.07},{"layer":"top","net":"M","rect":[14.7,1.035,15.3,1.6]},{"layer":"top","net":"GND","rect":[14.7,2.1,15.3,2.9]}],
+            "vias": [{"at":[15,2.6],"drill":0.3,"net":"GND"}],
+            "parts": [{"layer":"top","from":[15,0.535],"to":[15,1.035],"l_nh":680,"q":50},{"layer":"top","from":[15,1.6],"to":[15,2.1],"c_pf":2.2}],
+            "ports": [{"id":1,"at":[0,0],"layer":"top","ref":"gnd"},{"id":2,"at":[30,0],"layer":"top","ref":"gnd"}]});
+        let worst = |a: f64, b: f64| {
+            let out = call("simulate", &json!({"design": d, "from_ghz": a, "to_ghz": b, "goals": [{"s":"S21","min_db":-4}], "fidelity": "sketch"}), &|| false).unwrap().unwrap();
+            out.split("FAIL worst ").nth(1).unwrap_or_else(|| panic!("{out}")).split(' ').next().unwrap().parse::<f64>().unwrap()
+        };
+        let (wide, near) = (worst(0.01, 10.0), worst(0.1, 0.15));
+        assert!(near < -9.0 && (wide - near).abs() < 0.2, "{wide} {near}");
+    }
+
+    /// Nothing may be called good that the answer itself says is not known, nor lose its warnings.
+    #[test]
+    fn answers_say_what_they_do_not_know() {
+        let ask = |tool: &str, a: Value| call(tool, &a, &|| false).unwrap().unwrap_or_else(|e| e);
+        let d = design::read("examples/hairpin.json").unwrap();
+        let goal = |min: f64| json!([{"s":"S21","from_ghz":2.4,"to_ghz":2.4835,"min_db":min}]);
+        // On the slope of a filter the mesh matters.
+        let out = ask("simulate", json!({"design": d, "goals": goal(-11.0), "fidelity": "signoff"}));
+        assert!(out.contains("goals: 0/1 pass, 1 too close to call") && out.contains(">= -11 dB: TOO CLOSE TO CALL, worst -") && out.contains(" +-"), "{out}");
+        let r = out.split(' ').nth(1).unwrap().trim_end_matches(',').to_owned();
+        assert!(ask("simulate", json!({"design": d, "goals": goal(-20.0), "fidelity": "signoff"})).contains("goals: 1/1 pass\n"));
+        // The same through a query and in a list.
+        let out = ask("query", json!({"result": r, "goals": goal(-11.0)}));
+        assert!(out.contains("TOO CLOSE") && out.contains("onverged: from "), "{out}");
+        let out = ask("simulate", json!({"design": d, "goals": goal(-8.6), "set": [{"s12": 0.48}, {"s12": 0.47}]}));
+        assert!(out.contains(" ok, but close;"), "{out}");
+        let out = ask("simulate", json!({"design": d, "goals": goal(-20.0), "set": [{"s12": 0.48}, {"s12": 0.47}], "fidelity": "signoff"}));
+        assert!(out.contains("one mesh each"), "{out}");
+        // Not the first mesh alone, which the list stored.
+        let out = ask("simulate", json!({"design": d, "set": {"s12": 0.47}, "fidelity": "signoff", "dry_run": true}));
+        assert!(out.contains("valid: "), "{out}");
+        // A warning of one version, and all of them wrong.
+        let thick = json!({"params": {"L": 20}, "stackup": [{"copper":"top"},{"er":4.3,"tand":0,"h":3.2},{"copper":"gnd","plane":true}], "copper": [{"layer":"top","path":[[0,0],["L",0]],"width":6}],
+            "ports": [{"id":1,"at":[0,0],"layer":"top","ref":"gnd"},{"id":2,"at":["L",0],"layer":"top","ref":"gnd"}], "sweep": {"from_ghz":1,"to_ghz":9.3}});
+        let out = ask("simulate", json!({"design": thick, "goals": [{"s":"S21","min_db":-60}], "set": [{"L": 20}, {"L": 21}], "fidelity": "sketch"}));
+        assert!(out.contains("1/1 pass, but do not trust that") && out.contains("\nwarning (L=20): result creates power"), "{out}");
+        assert!(call("simulate", &json!({"design": thick, "set": [{"L": 0}, {"L": "L-20"}]}), &|| false).unwrap().unwrap_err().contains("L=0 FAILED"));
+        // What only shows when the mesh is made, and goals that cannot be meant.
+        let out = ask("simulate", json!({"design": thick, "from_ghz": 0.001, "to_ghz": 0.002, "set": {"L": 0.05}, "dry_run": true}));
+        assert!(out.contains("cannot be simulated below"), "{out}");
+        for (g, want) in [(json!({"s":"S11","from_ghz":2.4e9,"max_db":-10}), "are in GHz"), (json!({"s":"S11","max_db":-10,"min_db":-5}), "no value is both"), (json!({"s":"Gain1","min_db":3,"toward":[300,0]}), "theta from 0")] {
+            let out = ask("simulate", json!({"design": thick, "goals": [g]}));
+            assert!(out.contains(want), "{out}");
+        }
+        assert!(ask("simulate", json!({"design": thick, "goals": [{"s":"S11","from_ghz":9,"to_ghz":10,"max_db":-1}], "dry_run": true})).contains("would not be checked: S11"));
     }
 
     /// Versions run in groups that fit in memory.
