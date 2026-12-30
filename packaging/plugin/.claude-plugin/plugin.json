@@ -1,6 +1,6 @@
 {
   "name": "yaems",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "RF simulation for PCBs: S-parameters of traces, filters and antennas, tuning, line impedance and voltage drop",
   "author": {"name": "remd"},
   "repository": "https://github.com/quarterwave0/yaems",

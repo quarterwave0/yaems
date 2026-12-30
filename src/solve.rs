@@ -2,7 +2,6 @@
 //! double. Half the work of LU and half the bytes. Where correcting stalls, the same factor speeds up
 //! GMRES. Falls back to double, then to pivoted LU.
 use faer::linalg::triangular_solve::{solve_lower_triangular_in_place, solve_upper_triangular_in_place};
-use faer::linalg::solvers::Solve;
 use faer::traits::ComplexField;
 use crate::factor::factor;
 use crate::product::Scaled;
@@ -257,6 +256,10 @@ pub fn single(a: MatRef<'_, c64>, b: &Mat<c64>, spare: &Spare) -> Option<Mat<c64
     });
     // Only where the device failed, as here it would come out the same.
     let x = on_device.unwrap_or_else(|| refined::<c32>(a, b, par, spare));
+    // What follows takes twice as much.
+    if let (None, Some(d)) = (&x, device) {
+        d.rest();
+    }
     x.map(|x| a.scale(&x))
 }
 
@@ -266,13 +269,27 @@ pub fn double(a: MatRef<'_, c64>, b: &Mat<c64>, spare: &Spare) -> Mat<c64> {
     let b = &a.scale(b);
     a.scale(&refined::<c64>(a, b, faer::get_global_parallelism(), spare).unwrap_or_else(|| {
         spare.clear();
-        Mat::from_fn(b.nrows(), b.nrows(), |i, j| a.a[(i, j)] * (a.d[i] * a.d[j])).partial_piv_lu().solve(b)
+        pivoted(Mat::from_fn(b.nrows(), b.nrows(), |i, j| a.a[(i, j)] * (a.d[i] * a.d[j])), b)
     }))
+}
+
+/// A^-1 B in the memory of A, where the library's own would take three times that.
+fn pivoted(mut a: Mat<c64>, b: &Mat<c64>) -> Mat<c64> {
+    use faer::dyn_stack::{MemBuffer, MemStack};
+    use faer::linalg::lu::partial_pivoting::{factor, solve};
+    let (n, par, mut x) = (a.nrows(), faer::get_global_parallelism(), b.clone());
+    let need = factor::lu_in_place_scratch::<usize, c64>(n, n, par, Default::default()).or(solve::solve_in_place_scratch::<usize, c64>(n, x.ncols(), par));
+    let mut room = MemBuffer::new(need);
+    let (mut to, mut from) = (vec![0usize; n], vec![0usize; n]);
+    let rows = factor::lu_in_place(a.as_mut(), &mut to, &mut from, par, MemStack::new(&mut room), Default::default()).1;
+    solve::solve_in_place(a.as_ref(), a.as_ref(), rows, x.as_mut(), par, MemStack::new(&mut room));
+    x
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use faer::linalg::solvers::Solve;
 
     fn triangle(n: usize) -> Mat<c32> {
         Mat::from_fn(n, n, |i, j| c32::new((i as f32 * 1.3 + j as f32).sin(), (i as f32 - 0.7 * j as f32).cos()) * if i == j { 1.0 } else { 0.5 / n as f32 })
@@ -281,6 +298,17 @@ mod tests {
     fn library(l: MatRef<'_, c32>, mut y: MatMut<'_, c32>) {
         solve_lower_triangular_in_place(l, y.as_mut(), faer::get_global_parallelism());
         solve_upper_triangular_in_place(l.transpose(), y, faer::get_global_parallelism());
+    }
+
+    #[test]
+    fn pivots_as_the_library_does() {
+        for n in [1, 2, 33, 300] {
+            // Nothing on the diagonal, so that it does not go without.
+            let a = Mat::from_fn(n, n, |i, j| if i == j && n > 1 { c64::ZERO } else { c64::new((i as f64 * 1.3 + j as f64).sin(), (i as f64 - 0.7 * j as f64).cos()) + if i + j + 1 == n { c64::new(5.0, 0.0) } else { c64::ZERO } });
+            let b = Mat::from_fn(n, 3, |i, j| c64::new((i + j) as f64, 1.0));
+            let off = (pivoted(a.clone(), &b) - a.partial_piv_lu().solve(&b)).norm_l2() / b.norm_l2();
+            assert!(off < 1e-10, "{n}: {off}");
+        }
     }
 
     #[test]

@@ -201,6 +201,8 @@ pub struct Model {
     pub shut: [bool; 2],
     /// Cells per wavelength at the top of the band.
     pub cells: f64,
+    /// Frequencies to solve side by side where these are known.
+    at_once: usize,
 }
 
 /// One frequency: scattering between the ports, and what is needed to get at the currents.
@@ -213,7 +215,8 @@ struct Solution {
     raw: (Mat<c64>, Mat<c64>),
 }
 
-/// Systems with fewer unknowns are solved at several frequencies at once where these are known.
+/// Systems with fewer unknowns are solved at several frequencies at once where these are known and
+/// there is room for that.
 pub const AT_ONCE: usize = 1200;
 
 /// Weight of an error in the sums of currents, against one in S, when deciding whether to go on.
@@ -649,7 +652,9 @@ impl Model {
             tables += 2.0 * heights * heights * (1200.0 + 500.0 * r.height() / thin);
             kept += 2.0 * heights * heights * (1200.0 + 8.0 * far);
         }
-        let memory = 32e-9 * ((largest as f64).powi(2) + kept) * if largest < AT_ONCE && band.0 < band.1 { 5.0 } else { 1.0 } + 1.5e-6 * (design.ports.len() * plan.sphere.len()) as f64;
+        let one = 32e-9 * ((largest as f64).powi(2) + kept);
+        let at_once = if largest < AT_ONCE && band.0 < band.1 && 5.0 * one < crate::compute::memory().max(crate::compute::ALWAYS) { 5 } else { 1 };
+        let memory = one * at_once as f64 + 1.5e-6 * (design.ports.len() * plan.sphere.len()) as f64;
         let turns = (hi[0] - lo[0]).hypot(hi[1] - lo[1]) * er.sqrt() * (band.1 - band.0) / (C0 * 1e3);
         gate(&Size { unknowns, simple, dropped, rough, memory, seconds: Self::estimate(largest, 2.6e-6 * far * far + 5e-8 * tables) * if band.0 == band.1 { 1.0 } else { 14f64.max(8.0 + 3.0 * turns) } + 1.5 * kinds.len() as f64 })?;
         let traces = design.ports.iter().zip(&cal_of).filter_map(|(p, c)| {
@@ -671,7 +676,7 @@ impl Model {
         }).collect();
         let open = |f: fn(&Region) -> Option<usize>| solvers.iter().any(|s| f(s.region()).is_none());
         let shut = [!open(|r| r.top), !open(|r| r.bottom)];
-        Ok(Self { design, solvers, holes, cals, cal_of, unknowns, largest, traces, floor, tol, plan, shut, cells: wave / set.hmax })
+        Ok(Self { design, solvers, holes, cals, cal_of, unknowns, largest, traces, floor, tol, plan, shut, cells: wave / set.hmax, at_once })
     }
 
     /// Rough seconds per frequency, measured on a 12-core laptop, with those that the kernels take.
@@ -839,7 +844,7 @@ impl Model {
         };
         let first: Vec<f64> = if f1 / f0 - 1.0 < 1e-9 { vec![f0] } else { (0..5).map(|k| 0.5 * (f0 + f1) - 0.5 * (f1 - f0) * (PI * k as f64 / 4.0).cos()).collect() };
         // Small systems keep few threads busy, so take these all at once.
-        for fs_now in first.chunks(if self.largest < AT_ONCE { 5 } else { 1 }) {
+        for fs_now in first.chunks(self.at_once) {
             if stop() {
                 return Err("cancelled".into());
             }

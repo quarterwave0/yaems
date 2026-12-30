@@ -311,14 +311,17 @@ impl Results {
         self.fit.weights(f).iter().filter(|w| **w != c64::ZERO).count() == 1
     }
 
-    /// Of a watt sent into a port: taken in, radiated, sent along the board. More going out than in
-    /// is a fault that must show, unless it is within what the sweep leaves open. That matters where
-    /// nearly all is reflected and little is taken in.
+    /// The power taken in, where `out` goes out. More out than in is a fault that must show where the
+    /// solver ran. Between those points it only shows how little is taken in: a line passes nearly
+    /// all of it on, and the sweep leaves more open than the rest.
+    pub fn taken(&self, f: f64, taken: f64, out: f64) -> f64 {
+        if self.solved(f) && out - taken > ROUNDING { taken } else { taken.max(out) }.max(1e-9)
+    }
+
+    /// Of a watt sent into a port: taken in, radiated, sent along the board.
     fn powers(&self, f: f64, port: usize) -> [f64; 3] {
         let [taken, rad, guided] = self.power.eval(&self.fit, f, port);
-        let out = rad + guided;
-        let slack = ROUNDING + if self.solved(f) { 0.0 } else { 2.0 * self.err };
-        [if out - taken < slack { taken.max(out) } else { taken }.max(1e-9), rad, guided]
+        [self.taken(f, taken, rad + guided), rad, guided]
     }
 
     /// Of the power taken in: shares radiated and sent along the board.
@@ -683,6 +686,27 @@ mod tests {
             m[i * 4 + j] = c64::new(0.5, 0.0);
         }
         Results { design: "d".into(), fidelity: "design".into(), band: (1e9, 1e9), asked: (1e9, 1e9), ports: vec![(1, 45.0), (2, 45.0), (3, 45.0), (4, 45.0)], fit: Rational::fit(&[1e9], &[m]), samples: vec![1e9], err: 0.0, cut: false, unknowns: 0, line: None, seconds: 0.0, power: Power::default(), fields: None, shut: [false; 2], cells: 24.0, check: None, loaded: OnceLock::new(), traces: vec![], notes: vec![] }
+    }
+
+    /// What a line takes in is so little that it may come out below zero between solved points.
+    #[test]
+    fn no_more_than_all_is_radiated_between_points() {
+        let fs = [1e9, 1.4e9, 2e9];
+        let ys: Vec<Vec<c64>> = fs.iter().map(|f| vec![c64::new(f / 4e9, 0.1)]).collect();
+        let with = |taken: [f64; 4]| {
+            let rows = |v: [f64; 4]| serde_json::json!([v.map(|x| [x, 0.0])]);
+            let power = serde_json::from_value(serde_json::json!({"taken": rows(taken), "radiated": rows([0.002; 4]), "guided": rows([0.001; 4])})).unwrap();
+            Results { band: (1e9, 2e9), ports: vec![(1, 50.0)], fit: Rational::fit(&fs, &ys), samples: fs.to_vec(), err: 1e-3, power, ..four_port() }
+        };
+        let r = with([0.01, -0.03, -0.03, 0.01]);
+        assert!((r.shares(1e9, 0).0 - 0.2).abs() < 1e-9 && r.excess().is_none());
+        assert!(r.power.eval(&r.fit, 1.5e9, 0)[0] < -0.005);
+        for k in 0..=100 {
+            let (rad, guided) = r.shares(1e9 + 1e7 * k as f64, 0);
+            assert!(rad > 0.1 && rad + guided < 1.0 + 1e-9, "{k}: {rad} {guided}");
+        }
+        // Where it was solved, too much must show.
+        assert!(with([0.001, 0.0, 0.0, 0.01]).excess().is_some_and(|x| x.1 == 1e9 && (x.2 - 3.0).abs() < 1e-9));
     }
 
     #[test]
