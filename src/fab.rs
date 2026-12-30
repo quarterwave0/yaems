@@ -365,7 +365,7 @@ pub fn check(l: &Loaded, v: &Value, drawn: &Results, f: &Fab, a: &SimArgs, left:
             break;
         }
         let list = [joint.clone(), one].concat();
-        let runs = crate::compute::side_by_side(&list, |o| (*o, solve(o, a)));
+        let runs = crate::compute::side_by_side(&list, super::whole(drawn.size()), |o| (*o, solve(o, a)));
         if stop() {
             return Err("cancelled".into());
         }

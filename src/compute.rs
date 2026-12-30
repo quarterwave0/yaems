@@ -85,6 +85,12 @@ impl Drop for Room {
     }
 }
 
+/// What work of so many GB may really take. A solve is counted by its matrix, and its tables and what the
+/// GPU keeps add up to 0.2 GB: little for one alone, but not for several at once.
+fn really(gb: f64) -> f64 {
+    gb + (0.5 * gb).min(0.25)
+}
+
 /// Set aside `gb` of memory. Calls run side by side, and each may fit alone but not all together, so
 /// this waits for others to finish, at most until `late`. Err with the GB there are if it never fits.
 /// Must not be called from several threads of one call, which would wait for each other.
@@ -93,11 +99,12 @@ pub fn reserve(gb: f64, late: &dyn Fn() -> bool) -> Result<Room, f64> {
     loop {
         // What others have filled is no longer free either, so this is on the safe side.
         let has = memory();
-        if *taken + gb <= has.max(ALWAYS) {
-            *taken += gb;
-            return Ok(Room(gb));
+        let alone = *taken < 1e-9;
+        if if alone { gb } else { *taken + really(gb) } <= has.max(ALWAYS) {
+            *taken += really(gb);
+            return Ok(Room(really(gb)));
         }
-        if *taken < 1e-9 || late() {
+        if alone || late() {
             return Err(has);
         }
         taken = GIVEN_BACK.wait_timeout(taken, Duration::from_millis(200)).unwrap().0;
@@ -146,11 +153,12 @@ fn free() -> Option<f64> {
 /// At most this many pieces of work go side by side: more finish hardly sooner.
 const ABREAST: usize = 4;
 
-/// Do this for each, a few side by side, for work that takes turns by `reserve` where memory is short.
-/// Each has a thread of its own, as separate calls have: one of rayon's that waits for memory may hold
-/// up the very work it waits for.
-pub fn side_by_side<T: Sync, R: Send>(list: &[T], one: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    let most = ABREAST.min(threads() / 2).max(1);
+/// Do this for each, as many side by side as fit in memory with about `gb` each: what waits for memory
+/// already holds some. Should one need more after all, it takes turns by `reserve`. Each has a thread
+/// of its own, as separate calls have: one of rayon's that waits may hold up the very work it waits for.
+pub fn side_by_side<T: Sync, R: Send>(list: &[T], gb: f64, one: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let fit = (memory().max(ALWAYS) / really(gb)) as usize;
+    let most = ABREAST.min(threads() / 2).min(fit).max(1);
     // Threads set aside for this call are shared out. Else all draw on the same.
     let own = rayon::current_thread_index().is_some();
     let (gpu, one) = (gpu_allowed(), &one);
@@ -242,7 +250,8 @@ mod tests {
         for (most, gpu) in [(None, true), (Some(4), true), (None, false), (Some(1), false)] {
             let all = within(most, gpu, || {
                 let n = threads();
-                side_by_side(&list, |i| {
+                // Said to need little, so that they start together all the same.
+                side_by_side(&list, 1e-3, |i| {
                     let _room = reserve(0.7 * ALWAYS.max(memory()), &|| false).unwrap_or_else(|_| panic!("fits alone"));
                     let sum: usize = (0..64usize).into_par_iter().map(|k| { std::thread::sleep(Duration::from_micros(100)); k * usize::from(gpu_allowed() == gpu) }).sum();
                     (*i, sum, threads() <= n)
