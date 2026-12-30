@@ -610,6 +610,22 @@ impl Model {
                 (set, regions) = (fine, better);
             }
         }
+        // A coil and a capacitor resonate with the copper between them, which a low band alone would
+        // not have resolved: by up to 5% off in frequency.
+        let few = |r: &[(Region, Mesh)]| count(r) as f64 <= 2500.0 * detail * detail;
+        if let Some(span) = design.trap().filter(|_| exact.is_none() && fidelity != Fidelity::Sketch && few(&regions)) {
+            for k in [2.0, 3.0, 4.5] {
+                let fine = Settings { hmax: k * span / detail, ..set };
+                if fine.hmax >= set.hmax {
+                    break;
+                }
+                let better = mesh(&fine)?;
+                if few(&better) {
+                    (set, regions) = (fine, better);
+                    break;
+                }
+            }
+        }
         let unknowns = count(&regions);
         let edge = |c: &mesh::Cell| (0..3).map(|i| (0..3).map(|k| (c.v[i + 1][k] - c.v[i][k]).powi(2)).sum::<f64>().sqrt()).filter(|l| *l > 0.0).fold(f64::MAX, f64::min);
         // Measured on the test boards: errors above 0.3 dB at k h = 1.2e-6, none visible at 5e-6.
@@ -859,6 +875,9 @@ impl Model {
     fn tuned(&self, band: (f64, f64)) -> Vec<f64> {
         let of = |pick: fn(&crate::design::Element) -> Option<f64>| self.design.parts.iter().filter_map(move |p| pick(&p.element)).collect::<Vec<f64>>();
         let (l, c) = (of(|e| if let crate::design::Element::L { h, .. } = e { Some(*h) } else { None }), of(|e| if let crate::design::Element::C { f, .. } = e { Some(*f) } else { None }));
+        // Few points make a sketch, and coils also resonate with their pads, which have some 0.3 pF.
+        let pads: Vec<f64> = if self.cells < 15.0 { c.iter().map(|c| c + 0.3e-12).chain([0.3e-12]).collect() } else { vec![] };
+        let c = [c, pads].concat();
         let mut out: Vec<f64> = l.iter().flat_map(|l| c.iter().map(move |c| 0.5 / PI / (l * c).sqrt())).filter(|f| *f > band.0 && *f < band.1).collect();
         out.sort_by(f64::total_cmp);
         out.dedup_by(|b, a| *b < 1.03 * *a);

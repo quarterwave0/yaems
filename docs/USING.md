@@ -79,7 +79,7 @@ or `"env": {"YAEMS_THREADS": "4"}` in JSON settings. `YAEMS_MEMORY` is in GB for
 
 Three levels of `fidelity`: `sketch` to explore, `design` by default, and `signoff`, which refines the mesh until the result settles and states the error that is left.
 
-Designs are plain JSON with named params. `yaems <tool> --help` lists the arguments, `yaems check board.json` finds mistakes. In scripts, the exit code tells whether there was an answer, not whether goals were met. A filter or an antenna takes seconds, a dense board minutes. `"dry_run": true` estimates time and memory first, and `max_s` (default 120) refuses what would take longer.
+Designs are plain JSON with named params. `yaems <tool> --help` lists the arguments, `yaems check board.json` finds mistakes and says what a simulation would take, or lacks. In scripts, the exit code tells whether there was an answer, not whether goals were met. A filter or an antenna takes seconds, a dense board minutes. `"dry_run": true` estimates time and memory first, and `max_s` (default 120) refuses what would take longer.
 
 ## What it is for, and what not
 

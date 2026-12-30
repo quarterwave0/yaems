@@ -195,6 +195,8 @@ pub struct Design {
     pub parts: Vec<Part>,
     pub sweep: Option<(f64, f64)>,
     pub unit: Unit,
+    /// How far `widen` moved the edges of copper, out or in.
+    pub grown: f64,
     /// The copper of each layer as it comes out, where `widen` makes it differ from what is drawn.
     made: BTreeMap<usize, Vec<Op>>,
 }
@@ -454,7 +456,7 @@ impl Design {
         if pours * (shapes.len() + vias.len()) > 50 * MANY {
             return Err(format!("{pours} pours next to {} shapes and vias are too many; keep to the part of the board that matters", shapes.len() + vias.len()));
         }
-        let mut out = Self { stack, shapes, vias: vec![], ports, parts, sweep: sweep.map(|s| (s.from_ghz * 1e9, s.to_ghz * 1e9)), unit: Unit::of(scale), made: BTreeMap::new() };
+        let mut out = Self { stack, shapes, vias: vec![], ports, parts, sweep: sweep.map(|s| (s.from_ghz * 1e9, s.to_ghz * 1e9)), unit: Unit::of(scale), grown: 0.0, made: BTreeMap::new() };
         // A via without a net takes the net of the copper it lands on.
         for v in &mut vias {
             if v.net.is_none() {
@@ -474,6 +476,7 @@ impl Design {
     /// or in. Drills stay. Ports and parts go with the edge they sit on.
     fn widen(&mut self, by: f64) -> Result<(), String> {
         let e = by / 2.0;
+        self.grown = e;
         for s in &self.shapes {
             if let (Outline::Path { width, .. }, false, None) = (&s.outline, s.cut, s.pour)
                 && width + by < 1e-3
@@ -532,6 +535,20 @@ impl Design {
             s.pour = s.pour.map(|c| c - by);
         }
         Ok(())
+    }
+
+    /// The shortest coil or capacitor on a board that has both.
+    pub fn trap(&self) -> Option<f64> {
+        let l = self.parts.iter().filter(|p| matches!(p.element, Element::L { .. })).count();
+        let c = self.parts.iter().filter(|p| matches!(p.element, Element::C { .. })).count();
+        let long = self.parts.iter().filter(|p| !matches!(p.element, Element::R(_))).map(|p| (p.to[0] - p.from[0]).hypot(p.to[1] - p.from[1])).fold(f64::MAX, f64::min);
+        (l > 0 && c > 0).then_some(long.max(0.2))
+    }
+
+    /// Where a point that was on the edge of copper as drawn went with it, if the edge moved in.
+    pub fn drawn_in(&self, layer: usize, p: P2) -> P2 {
+        let Some(now) = self.made.get(&layer).filter(|now| self.grown < 0.0 && !copper(now.iter().filter(|o| inside(&o.0, p)).map(|o| &o.1))) else { return p };
+        nearest_edge(now, p).filter(|x| x.0 < 0.01 - 1.5 * self.grown).map_or(p, |x| x.1)
     }
 
     /// Where copper with its edges moved out by `e` fills a gap beside a drawn shape: just beyond the
@@ -694,7 +711,14 @@ impl Design {
                 let (_, s, poly) = blank[k];
                 todo.extend((0..blank.len()).filter(|j| !seen[*j] && blank[*j].1.layer == s.layer && touch(poly, &blank[*j].2)));
                 nets.extend(solid.iter().filter(|(_, o, p)| o.layer == s.layer && !o.tie && !s.tie && touch(poly, p)).filter_map(|o| o.1.net.clone()));
-                nets.extend(self.vias.iter().filter(|v| !v.tie && !s.tie && v.span.0 <= s.layer && s.layer <= v.span.1 && touch(poly, &[circle(v.at, if self.has_pad(v, s.layer) { v.pad } else { v.drill } / 2.0)])).filter_map(|v| v.net.clone()));
+                let end = |v: &Via, l: usize| [circle(v.at, if self.has_pad(v, l) { v.pad } else { v.drill } / 2.0)];
+                for v in self.vias.iter().filter(|v| !v.tie && !s.tie && v.span.0 <= s.layer && s.layer <= v.span.1 && touch(poly, &end(v, s.layer))) {
+                    nets.extend(v.net.clone());
+                    // One without a net carries on to other layers.
+                    let on = |o: &Shape, p: &Vec<Vec<P2>>| v.net.is_none() && o.layer != s.layer && v.span.0 <= o.layer && o.layer <= v.span.1 && touch(p, &end(v, o.layer));
+                    todo.extend((0..blank.len()).filter(|j| !seen[*j] && on(blank[*j].1, &blank[*j].2)));
+                    nets.extend(solid.iter().filter(|(_, o, p)| !o.tie && on(o, p)).filter_map(|o| o.1.net.clone()));
+                }
             }
             nets.sort();
             nets.dedup();

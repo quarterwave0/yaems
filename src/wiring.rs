@@ -138,8 +138,10 @@ fn warnings(d: &Design, wrong: &mut Vec<String>) -> Vec<String> {
     let at = |layer: usize, p: P2| edges.iter().filter(|e| loops[e.piece].layer == layer).min_by(|x, y| closest(p, x.a, x.b).0.total_cmp(&closest(p, y.a, y.b).0)).map(|e| (e.piece, e.net));
 
     for (what, layer, p) in d.ports.iter().map(|p| (format!("port {}", p.id), p.layer, p.at)).chain(d.parts.iter().flat_map(|p| [(format!("{} from", p.name), p.layer, p.from), (format!("{} to", p.name), p.layer, p.to)])) {
-        if let Some(m) = corner(&loops, layer, p) {
-            wrong.push(format!("{what} at {} is on a corner of the copper; put it in the middle of the edge it connects to, such as {}", d.unit.at(p), d.unit.at(m)));
+        match corner(&loops, layer, p) {
+            Some(Some(m)) => wrong.push(format!("{what} at {} is on a corner of the copper; put it in the middle of the edge it connects to, such as {}", d.unit.at(p), d.unit.at(m))),
+            Some(None) => wrong.push(format!("{what} at {} is on a sharp tip of the copper, which has no width to connect to; cut the tip off flat, as wide as what it connects to, and put it in the middle of that edge", d.unit.at(p))),
+            None => {}
         }
     }
     for p in d.ports.iter() {
@@ -308,23 +310,18 @@ fn apart(edges: &[Edge], loops: &[Loop], all: &Groups, net: Option<&str>, groups
         }))
 }
 
-/// The edges that meet at a point which is a corner, as their other ends.
-fn meeting(loops: &[Loop], layer: usize, p: P2) -> Option<[P2; 2]> {
+/// Whether a point is on a corner, and then the middle of the shorter edge there, if it is one where an
+/// edge ends and not a tip. A connection fits well on blunt ones, as of a pad with six or eight sides.
+fn corner(loops: &[Loop], layer: usize, p: P2) -> Option<Option<P2>> {
     loops.iter().filter(|l| l.layer == layer).find_map(|l| {
         let n = l.pts.len();
         let i = (0..n).find(|i| (l.pts[*i][0] - p[0]).hypot(l.pts[*i][1] - p[1]) < 1e-3)?;
         let (a, b) = (l.pts[(i + n - 1) % n], l.pts[(i + 1) % n]);
         let (u, v) = ([p[0] - a[0], p[1] - a[1]], [b[0] - p[0], b[1] - p[1]]);
-        // Curves have many small turns.
-        ((u[0] * v[0] + u[1] * v[1]) < 0.85 * u[0].hypot(u[1]) * v[0].hypot(v[1])).then_some([a, b])
+        let along = (u[0] * v[0] + u[1] * v[1]) / (u[0].hypot(u[1]) * v[0].hypot(v[1]));
+        let q = if u[0].hypot(u[1]) < v[0].hypot(v[1]) { a } else { b };
+        (along < 0.2).then_some((along > -0.2).then_some([0.5 * (p[0] + q[0]), 0.5 * (p[1] + q[1])]))
     })
-}
-
-/// The middle of the shorter edge at a corner, if the point is on one.
-fn corner(loops: &[Loop], layer: usize, p: P2) -> Option<P2> {
-    let far = |q: &P2| (q[0] - p[0]).hypot(q[1] - p[1]);
-    let q = meeting(loops, layer, p)?.into_iter().min_by(|a, b| far(a).total_cmp(&far(b)))?;
-    Some([0.5 * (p[0] + q[0]), 0.5 * (p[1] + q[1])])
 }
 
 /// The length of the edge around a point in its middle, if both edges next to it are shorter: the side
@@ -473,6 +470,19 @@ mod tests {
         // Ports on a corner and on a side.
         assert!(look(json!([whole]), json!([port(1, "top", 0.0, 0.0), port(2, "top", 20.0, 0.75)]), json!([])).starts_with("port 2 at (20, 0.75) is on a corner of the copper; put it in the middle of the edge it connects to, such as (20, 0)"));
         assert!(look(json!([whole]), json!([port(1, "top", 0.0, 0.0), port(2, "top", 10.0, 0.75)]), json!([])).starts_with(" | port 2 takes all of the edge that it is in the middle of, 20 mm long"));
+    }
+
+    /// A part fits on the blunt corner of a pad, not on a sharp tip; and copper without a net joins
+    /// others through vias too.
+    #[test]
+    fn corners_blunt_and_sharp() {
+        let mut v = json!({"stackup": [{"copper": "top"}, {"er": 4.3, "h": 0.5}, {"copper": "gnd", "plane": true}, {"er": 4.3, "h": 0.5}, {"copper": "bot"}], "copper": [{"layer": "top", "path": [[0, 0], [9, 0]], "width": 0.3, "net": "A"}, {"layer": "top", "net": "A", "poly": [[8.7, 0], [8.85, 0.26], [9.15, 0.26], [9.3, 0], [9.15, -0.26], [8.85, -0.26]]}, {"layer": "top", "net": "B", "poly": [[9.7, 0], [9.85, 0.26], [10.15, 0.26], [10.3, 0], [10.15, -0.26], [9.85, -0.26]]}, {"layer": "top", "path": [[10, 0], [20, 0]], "width": 0.3, "net": "B"}], "ports": [{"id": 1, "at": [0, 0], "layer": "top", "ref": "gnd"}, {"id": 2, "at": [20, 0], "layer": "top", "ref": "gnd"}], "parts": [{"name": "C1", "layer": "top", "from": [9.3, 0], "to": [9.7, 0], "c_pf": 1}], "vias": [], "sweep": {"from_ghz": 1, "to_ghz": 3}});
+        let look = |v: &Value| Design::parse(v).unwrap().problems().0.join(" | ");
+        assert_eq!(look(&v), "");
+        v["copper"][1]["poly"] = json!([[8.7, 0.3], [9.3, 0], [8.7, -0.3]]);
+        assert!(look(&v).contains("C1 from at (9.3, 0) is on a sharp tip"), "{}", look(&v));
+        let short = json!({"stackup": [{"copper": "top"}, {"er": 4.3, "h": 0.5}, {"copper": "gnd", "plane": true}, {"er": 4.3, "h": 0.5}, {"copper": "bot"}], "copper": [{"layer": "top", "path": [[0, 0], [10, 0]], "width": 1, "net": "A"}, {"layer": "top", "rect": [9.5, -0.5, 12, 0.5]}, {"layer": "bot", "rect": [11, -0.5, 14, 0.5]}, {"layer": "bot", "path": [[13.5, 0], [20, 0]], "width": 1, "net": "B"}], "ports": [{"id": 1, "at": [0, 0], "layer": "top", "ref": "gnd"}, {"id": 2, "at": [20, 0], "layer": "bot", "ref": "gnd"}], "parts": [], "vias": [{"at": [11.5, 0], "drill": 0.3}], "sweep": {"from_ghz": 1, "to_ghz": 3}});
+        assert!(look(&short).contains("which has no net, joins A and B"), "{}", look(&short));
     }
 
     /// Working boards, all without a word.

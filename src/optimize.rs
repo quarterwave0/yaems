@@ -281,14 +281,18 @@ impl<'a> Search<'a> {
         self.slope.len()
     }
 
-    /// Change of each goal's margin per percent of param `i`, in the goal's own units.
-    pub fn sensitivity(&self, base: &Point, i: usize) -> Vec<f64> {
+    /// Change of each goal's margin with param `i` 1% up, in the goal's own units, and 1% down if that is
+    /// not simply the opposite: at an optimum both lose.
+    pub fn sensitivity(&self, base: &Point, i: usize) -> Vec<(f64, Option<f64>)> {
         let at = |by: f64| {
             let d: Vec<f64> = (0..base.at.len()).map(|k| if k == i { by } else { 0.0 }).collect();
             self.margins(|w, k, f| self.model(base, &d, w, k, f))
         };
-        let (a, b) = (at(-0.01), at(0.01));
-        a.iter().zip(&b).zip(&self.watched).map(|((a, b), w)| 0.5 * (b - a) * w.scale).collect()
+        let (a, m, b) = (at(-0.01), at(0.0), at(0.01));
+        a.iter().zip(&b).zip(m).zip(&self.watched).map(|(((a, b), m), w)| {
+            let (down, up) = ((a - m) * w.scale, (b - m) * w.scale);
+            if (up + down).abs() < 0.3 * (up - down).abs() + 0.05 { (0.5 * (up - down), None) } else { (up, Some(down)) }
+        }).collect()
     }
 }
 
@@ -312,9 +316,14 @@ mod tests {
             assert!(out.contains("goals: 2/2 pass") && out.contains("margin per +1%"), "{out}");
             let worst: f64 = out.lines().find(|l| l.contains("dB: PASS")).and_then(|l| l.split("worst ").nth(1)?.split(' ').next()?.parse().ok()).unwrap();
             assert!(worst < want, "{out}");
+            // At the optimum of a patch it costs as much to be too short as to be too long.
+            assert!(board != "patch" || out.contains(" at -1%)"), "{out}");
             let runs: usize = out.split(" after ").nth(1).and_then(|l| l.split(' ').next()?.parse().ok()).unwrap();
             assert!(runs <= 25, "{out}");
         }
+        // The example of the guide, with goals that reach the ends of the sweep.
+        let out = crate::tools::call("optimize", &json!({"design": "examples/lowpass.json", "vary": {"c1": [0.5, 3], "l1": [1.5, 6], "c2": [1, 5]}}), &|| false).unwrap().unwrap();
+        assert!(out.contains("goals: 3/3 pass"), "{out}");
         // A line beside a resonator, whose notch lies between the points of the search: that no width
         // helps must show, and an unused param must stay as it is.
         let line = json!({"params": {"w": 1.07, "LC": 20, "no": 3}, "stackup": [{"copper":"top"},{"er":3.66,"tand":0.0037,"h":0.508},{"copper":"gnd","plane":true}],

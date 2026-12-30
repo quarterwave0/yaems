@@ -54,10 +54,17 @@ impl Worst {
     /// A shift in frequency and an error in size, as found by comparing meshes on ten boards; at
     /// signoff also what the last finer mesh changed, by the rule that signoff uses for S.
     pub fn new(r: &Results, g: &Goal, pairs: &[[u32; 2]]) -> Result<Self, String> {
+        // Of two limits the one that is missed, or may be: each has an error of its own.
+        if let [Some(low), Some(high)] = g.sides() {
+            let l = [Self::new(r, &low, pairs)?, Self::new(r, &high, pairs)?];
+            return Ok(l.into_iter().min_by(|x, y| y.misses().cmp(&x.misses()).then((x.margin - x.error).total_cmp(&(y.margin - y.error)))).unwrap());
+        }
         let (a, b) = r.clip(g.from_ghz, g.to_ghz)?;
+        let far = matches!(r.trace(&g.s, pairs)?, Trace::Far(..));
         let at = |r: &Results, by: f64| {
-            let f = |f: f64| Some((f * (1.0 + by)).clamp(r.band.0, r.band.1) / 1e9);
-            r.margin(&Goal { from_ghz: f(a), to_ghz: f(b), ..g.clone() }, pairs)
+            // Patterns are known within the band only.
+            let f = |f: f64| f * (1.0 + by);
+            if far { r.margin_in(g, pairs, f(a).clamp(r.band.0, r.band.1), f(b).clamp(r.band.0, r.band.1)) } else { r.margin_in(g, pairs, f(a), f(b)) }
         };
         let (margin, value, _) = at(r, 0.0)?;
         let [shift, flat, share] = match r.fidelity.as_str() {
@@ -66,7 +73,6 @@ impl Worst {
             _ => SIGNOFF,
         };
         let last = !matches!(r.fidelity.as_str(), "sketch" | "design");
-        let far = matches!(r.trace(&g.s, pairs)?, Trace::Far(..));
         let size = 10f64.powf(value / 20.0);
         let off = |x: f64| if x.is_finite() { (x - margin).abs() } else { 0.0 };
         let mut error: f64 = 0.0;
@@ -120,6 +126,10 @@ impl Worst {
     /// Signoff gave a verdict, whichever.
     pub fn known(&self) -> bool {
         self.firm && self.settled
+    }
+
+    pub fn misses(&self) -> bool {
+        self.word() == "MISSES"
     }
 
     pub fn holds(&self) -> bool {

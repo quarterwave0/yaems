@@ -382,9 +382,18 @@ impl Loaded {
     /// Goals by name, with the band where a name is not enough.
     fn labels(&self) -> Vec<String> {
         self.goals.iter().map(|g| {
-            let same = self.goals.iter().filter(|x| x.s == g.s).count() > 1;
-            let f = |f: Option<f64>| f.map_or(String::new(), results::six);
-            if same { format!("{}[{}-{}]", g.s, f(g.from_ghz), f(g.to_ghz)) } else { g.s.clone() }
+            let same = |k: fn(&Goal) -> [Option<f64>; 2]| self.goals.iter().filter(|x| x.s == g.s && k(x) == k(g)).count() > 1;
+            if !same(|_| [None; 2]) {
+                return g.s.clone();
+            }
+            let band = match (g.from_ghz.map(results::six), g.to_ghz.map(results::six)) {
+                (Some(a), Some(b)) => format!("[{a}-{b}]"),
+                (Some(a), None) => format!("[from {a}]"),
+                (None, Some(b)) => format!("[to {b}]"),
+                (None, None) => String::new(),
+            };
+            let limit = if same(|g| [g.from_ghz, g.to_ghz]) { g.max_db.map(|m| format!("<={}", num(m))).or(g.min_db.or(g.min_pct).map(|m| format!(">={}", num(m)))) } else { None };
+            format!("{}{band}{}", g.s, limit.unwrap_or_default())
         }).collect()
     }
 
@@ -814,6 +823,11 @@ fn passes_signoff(l: &Loaded, r: &Results) -> bool {
     r.fidelity == "signoff" && !l.goals.is_empty() && l.goals.iter().all(|g| r.margin(g, &l.pairs).is_ok_and(|m| m.0 >= 0.0))
 }
 
+fn outside(g: &Goal) -> String {
+    let f = |f: Option<f64>| f.map_or(String::new(), results::six);
+    format!("{} {}-{} GHz: not checked, outside the simulated band; widen that with from_ghz and to_ghz", g.s, f(g.from_ghz), f(g.to_ghz))
+}
+
 fn full_report(l: &Loaded, r: &Results, key: &str, id: &str, cached: bool, params: &str) -> ToolResult {
     r.check_pairs(&l.pairs)?;
     let mut out = format!("result {key}, design {id} | {} to {} GHz, {}, ", results::ghz(r.band.0), results::ghz(r.band.1), r.fidelity);
@@ -847,7 +861,7 @@ fn full_report(l: &Loaded, r: &Results, key: &str, id: &str, cached: bool, param
             }
         }
         for g in &unseen {
-            write!(lines, "\n{} {}-{} GHz: not checked, outside the simulated band; widen that with from_ghz and to_ghz", g.s, g.from_ghz.map_or(String::new(), results::six), g.to_ghz.map_or(String::new(), results::six)).unwrap();
+            write!(lines, "\n{}", outside(g)).unwrap();
         }
         if seen.is_empty() {
             write!(out, "\ngoals: none checked{lines}").unwrap();
@@ -862,6 +876,8 @@ fn full_report(l: &Loaded, r: &Results, key: &str, id: &str, cached: bool, param
                 rest += ", but do not trust that: see the warnings";
             } else if near > 0 {
                 write!(rest, ", {near} of these by less than this mesh may be off: confirm with fidelity {}", if r.fidelity == "sketch" { "design" } else { "signoff" }).unwrap();
+            } else if good > 0 && r.band.0 == r.band.1 && r.fidelity != "signoff" {
+                rest += "; one frequency does not show how steep S is there, which decides how far this mesh may be off: sweep a little around it";
             }
             write!(out, "\ngoals: {good}/{} pass{rest}{lines}", l.goals.len()).unwrap();
         }
@@ -1262,21 +1278,23 @@ fn optimize_with(a: OptimizeArgs, stop: Stop) -> ToolResult {
     }
     let short = l.goals.iter().filter_map(|g| Some((-best.r.margin(g, &l.pairs).ok()?.0, g))).filter(|x| x.0 > if x.1.min_pct.is_some() { 10.0 } else { 5.0 }).max_by(|a, b| a.0.total_cmp(&b.0));
     let changed: Vec<String> = knobs.iter().zip(&best.at).filter(|(k, d)| **d != 0.0 || k.from != k.was).map(|(k, d)| format!("{} {} -> {}", k.name, num(k.was), num(k.value(*d)))).collect();
-    let mut out = format!("{} after {} simulations, {} s", if !changed.is_empty() { changed.join(", ") } else if start >= enough { "goals already met with room to spare; nothing changed".into() } else { "nothing better found".into() }, runs.load(std::sync::atomic::Ordering::Relaxed), num(t.elapsed().as_secs_f64()));
+    // The search does not look past the end of the sweep, where a goal may reach.
+    let sure = l.goals.iter().all(|g| Worst::new(&best.r, g, &l.pairs).is_ok_and(|w| !w.near()));
+    let mut out = format!("{} after {} simulations, {} s", if !changed.is_empty() { changed.join(", ") } else if start >= enough { format!("goals already met{}; nothing changed", if sure { " with room to spare" } else { ", but not surely, see below" }) } else { "nothing better found".into() }, runs.load(std::sync::atomic::Ordering::Relaxed), num(t.elapsed().as_secs_f64()));
     let at_edge: Vec<&str> = knobs.iter().zip(&best.at).zip(&bounds).filter(|((_, d), b)| (**d - b.0).min(b.1 - **d) < 2e-3).map(|((k, _), _)| k.name.as_str()).collect();
     if !at_edge.is_empty() && search.worst(&best) < 0.0 {
         write!(out, "\n{} reached its bound; widen it to go further", at_edge.join(", ")).unwrap();
     }
     if !why.is_empty() {
         write!(out, "\n{why}").unwrap();
-    } else if let Some((by, g)) = short {
+    } else if let Some((by, g)) = short.filter(|_| at_edge.is_empty()) {
         write!(out, "\nthe goals are out of reach from here, {} by {by:.0} {}: change the layout itself, or look for a better start with simulate and a list of sets that are far apart", g.s, if g.min_pct.is_some() { "%" } else { "dB" }).unwrap();
     }
     if search.learned() == n {
         let labels = l.labels();
         write!(out, "\nmargin per +1%:").unwrap();
         for (i, k) in knobs.iter().enumerate() {
-            let list: Vec<String> = search.sensitivity(&best, i).iter().zip(&labels).map(|(v, g)| format!("{g} {v:+.2}")).collect();
+            let list: Vec<String> = search.sensitivity(&best, i).iter().zip(&labels).map(|((up, down), g)| format!("{g} {up:+.2}{}", down.map_or(String::new(), |d| format!(" ({d:+.2} at -1%)")))).collect();
             write!(out, "{} {} {}{}", if i == 0 { "" } else { ";" }, k.name, list.join(" "), if search.idle(i) { " (no effect at all: nothing that matters in the layout uses it)" } else { "" }).unwrap();
         }
     }
@@ -1462,7 +1480,7 @@ fn query(args: &Value) -> ToolResult {
         out.push(save(&path, &r.touchstone(points.max(2), band))? + if r.alike() { "" } else { ", all ports referred to 50 ohm, as the format has one impedance for all; S here goes by the z0 of each" });
     }
     for g in &a.goals {
-        out.push(r.goal(g, &a.pairs)?.0);
+        out.push(if r.covers(g) { r.goal(g, &a.pairs)?.0 } else { outside(g) });
     }
     if let Some(p) = &a.pattern {
         out.push(pattern(&r, p)?);
@@ -1581,6 +1599,38 @@ mod tests {
     }
 
     /// Nothing may be called good that the answer itself says is not known, nor lose its warnings.
+    /// Each limit of a goal has an error of its own, also at the very end of the sweep, and a trap swept
+    /// no higher than it resonates is meshed as finely as one that is.
+    #[test]
+    fn errors_hold_where_little_is_known() {
+        let ask = |tool: &str, a: Value| call(tool, &a, &|| false).unwrap().unwrap();
+        let d = design::read("tests/boards/hairpin/design.json").unwrap();
+        let mut edge = design::read("examples/hairpin.json").unwrap();
+        edge["sweep"] = json!({"from_ghz": 2.4, "to_ghz": 2.4835});
+        let out = ask("simulate", json!({"design": edge, "goals": [{"s":"S21","min_db":-9.9}]}));
+        assert!(out.contains("1 of these by less than this mesh may be off") && out.contains("but this mesh may be off by 3."), "{out}");
+        let out = ask("simulate", json!({"design": d, "from_ghz": 2.4, "to_ghz": 2.4, "goals": [{"s":"S21","min_db":-9.9}]}));
+        assert!(out.contains("one frequency does not show how steep"), "{out}");
+        let off = |goals: Value| { let o = ask("simulate", json!({"design": d, "goals": goals})); o.split(">= -8.4 dB: ").nth(1).unwrap().lines().next().unwrap().to_owned() };
+        let band = |g: Value| { let mut g = g; (g["s"], g["from_ghz"], g["to_ghz"]) = (json!("S21"), json!(2.3), json!(2.4835)); json!([g]) };
+        let alone = off(band(json!({"min_db": -8.4})));
+        assert!(alone == off(band(json!({"min_db": -8.4, "max_db": -1}))), "{alone}");
+        let trap = json!({"stackup": [{"copper": "top"}, {"er": 3.66, "tand": 0.0037, "h": 0.508}, {"copper": "gnd", "plane": true}], "copper": [{"layer": "top", "net": "A", "path": [[0, 0], [10, 0]], "width": 1.07}, {"layer": "top", "net": "A", "rect": [9, -1.2, 10, 1.2]}, {"layer": "top", "net": "B", "rect": [10.6, -1.2, 11.6, 1.2]}, {"layer": "top", "net": "B", "path": [[10.6, 0], [20, 0]], "width": 1.07}], "parts": [{"layer": "top", "from": [10, 0.8], "to": [10.6, 0.8], "l_nh": 2, "q": 80}, {"layer": "top", "from": [10, -0.8], "to": [10.6, -0.8], "c_pf": 10}], "ports": [{"id": 1, "at": [0, 0], "layer": "top", "ref": "gnd"}, {"id": 2, "at": [20, 0], "layer": "top", "ref": "gnd"}], "goals": [{"s": "S21", "from_ghz": 0.865, "to_ghz": 0.885, "max_db": -12}], "sweep": {"from_ghz": 0.5, "to_ghz": 1.5}});
+        let low = ask("simulate", json!({"design": trap}));
+        assert!(low.contains("FAIL worst -2.9"), "{low}");
+        // Of two goals the one out of the band says so, and the other is still checked.
+        let r = low[7..17].to_owned();
+        let out = ask("query", json!({"result": r, "goals": [{"s":"S21","from_ghz":3,"to_ghz":4,"max_db":-3}, {"s":"S21","from_ghz":0.6,"to_ghz":0.7,"min_db":-3}]}));
+        assert!(out.contains("S21 3-4 GHz: not checked") && out.contains("S21 0.6-0.7 GHz >= -3 dB: PASS"), "{out}");
+    }
+
+    #[test]
+    fn goals_have_names_that_tell_them_apart() {
+        let of = |g: Value| Loaded::new(&json!({"goals": g})).unwrap().labels();
+        assert_eq!(of(json!([{"s":"S11","max_db":-10}, {"s":"S21","to_ghz":2,"min_db":-1}, {"s":"S21","from_ghz":4.8,"max_db":-20}, {"s":"S21","from_ghz":3,"to_ghz":4,"max_db":-20}])), ["S11", "S21[to 2]", "S21[from 4.8]", "S21[3-4]"]);
+        assert_eq!(of(json!([{"s":"S21","max_db":-1}, {"s":"S21","min_db":-3.5}])), ["S21<=-1", "S21>=-3.5"]);
+    }
+
     #[test]
     fn answers_say_what_they_do_not_know() {
         let ask = |tool: &str, a: Value| call(tool, &a, &|| false).unwrap().unwrap_or_else(|e| e);

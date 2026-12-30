@@ -375,7 +375,7 @@ fn the_command_line_says_what_is_wrong() {
     let (ok, o, _) = run(&["check", "a.json"], "");
     assert!(ok && o.contains("\nsimulation: "), "{o}");
     // What it lacks, goals out of its band, and arguments around a design with mistakes of their own.
-    let mut look = |args: Value, want: &str| {
+    let look = |args: Value, want: &str| {
         std::fs::write(dir.join("c.json"), args.to_string()).unwrap();
         let (ok, o, e) = run(&["check", "c.json"], "");
         assert!((o + &e).contains(want) && ok == want.starts_with(' '), "{want}: {e}");

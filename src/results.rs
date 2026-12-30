@@ -216,6 +216,14 @@ pub struct Goal {
 }
 
 impl Goal {
+    /// One goal for the lower limit and one for the upper, if it has both.
+    pub fn sides(&self) -> [Option<Goal>; 2] {
+        if self.max_db.is_none() || self.min_db.is_none() {
+            return [None, None];
+        }
+        [Some(Goal { max_db: None, ..self.clone() }), Some(Goal { min_db: None, ..self.clone() })]
+    }
+
     /// Upper and lower limit in the units of the trace.
     pub fn limits(&self, t: Trace) -> Result<(Option<f64>, Option<f64>), String> {
         let pct = matches!(t, Trace::Far(Far::Eff | Far::Total, _));
@@ -557,7 +565,10 @@ impl Results {
         for (lim, sign, word) in [(max, 1.0, "<="), (min, -1.0, ">=")] {
             let Some(lim) = lim else { continue };
             let worst = most(&c, sign);
-            let one = Worst { margin: sign * (lim - worst.1), ..all };
+            let one = match g.sides() {
+                [Some(low), Some(high)] => Worst::new(self, if sign > 0.0 { &high } else { &low }, pairs)?,
+                _ => Worst { margin: sign * (lim - worst.1), ..all },
+            };
             let is = one.verdict();
             end = end.max(is);
             near |= one.near();
@@ -587,8 +598,13 @@ impl Results {
 
     /// Decibels to spare at the worst point (negative: missed), the value there and its frequency.
     pub fn margin(&self, g: &Goal, pairs: &[[u32; 2]]) -> Result<(f64, f64, f64), String> {
-        let t = self.trace(&g.s, pairs)?;
         let (a, b) = self.clip(g.from_ghz, g.to_ghz)?;
+        self.margin_in(g, pairs, a, b)
+    }
+
+    /// The same between other frequencies, for S also a little beyond the band.
+    pub fn margin_in(&self, g: &Goal, pairs: &[[u32; 2]], a: f64, b: f64) -> Result<(f64, f64, f64), String> {
+        let t = self.trace(&g.s, pairs)?;
         let (max, min) = g.limits(t)?;
         let room = |v: f64| max.map_or(f64::MAX, |m| m - v).min(min.map_or(f64::MAX, |m| v - m));
         Ok(self.curve_to(t, pairs, a, b, g.toward).into_iter().map(|(f, v)| (room(v), v, f)).fold((f64::INFINITY, 0.0, a), |m, x| if x.0 < m.0 { x } else { m }))
@@ -618,14 +634,12 @@ impl Results {
             } else if spans.is_empty() {
                 out += "; never below -10";
             } else {
-                let s: Vec<_> = spans.iter().take(4).map(|s| format!("{}-{}", at_ghz(s.0), at_ghz(s.1))).collect();
-                write!(out, "; below -10 at {}", s.join(", ")).unwrap();
+                write!(out, "; below -10 at {}", listed(&spans)).unwrap();
             }
         } else {
             write!(out, " max {:.2} dB at {}, min {:.1} at {}", hi.1, at_ghz(hi.0), lo.1, at_ghz(lo.0)).unwrap();
             if lo.1 < hi.1 - 3.0 && hi.1 > -20.0 {
-                let s: Vec<_> = spans(&c, |v| v >= hi.1 - 3.0).iter().take(4).map(|s| format!("{}-{}", at_ghz(s.0), at_ghz(s.1))).collect();
-                write!(out, "; within 3 dB of max at {}", s.join(", ")).unwrap();
+                write!(out, "; within 3 dB of max at {}", listed(&spans(&c, |v| v >= hi.1 - 3.0))).unwrap();
             }
         }
         out
@@ -777,6 +791,12 @@ impl Results {
         let r = Mat::from_fn(n, n, |i, j| id(i, j) + y[(i, j)]).partial_piv_lu().solve(&Mat::from_fn(n, n, |i, j| id(i, j) - y[(i, j)]));
         (0..n * n).map(|t| r[(t / n, t % n)]).collect()
     }
+}
+
+/// The first few of some stretches, and how many more there are.
+fn listed(spans: &[(f64, f64)]) -> String {
+    let s: Vec<_> = spans.iter().take(4).map(|s| format!("{}-{}", at_ghz(s.0), at_ghz(s.1))).collect();
+    s.join(", ") + &if spans.len() > 4 { format!(" and {} more up to {}", spans.len() - 4, at_ghz(spans[spans.len() - 1].1)) } else { String::new() }
 }
 
 /// Stretches where `keep` holds.

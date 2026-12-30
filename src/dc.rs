@@ -249,7 +249,8 @@ fn pieces(d: &Design, board: (P2, P2), scale: f64) -> Result<Vec<Piece>, String>
 }
 
 /// The area a pin at `at` is soldered to: the size given, else the pad drawn there, else a disc.
-fn landing(d: &Design, layer: usize, at: P2, size: Option<P2>, others: &[P2]) -> (Vec<P2>, String) {
+/// A pad is not taken whole if `shared`, and a disc is at most `most` wide.
+fn landing(d: &Design, layer: usize, at: P2, size: Option<P2>, shared: &dyn Fn(&dyn Fn(P2) -> bool) -> bool, most: f64) -> (Vec<P2>, String) {
     if let Some([w, h]) = size {
         return if h == 0.0 { (circle(at, w / 2.0), format!("disc {}", d.unit.len(w))) } else { (rect([at[0] - w / 2.0, at[1] - h / 2.0], [at[0] + w / 2.0, at[1] + h / 2.0]), format!("{} x {}", d.unit.bare(w), d.unit.len(h))) };
     }
@@ -258,7 +259,7 @@ fn landing(d: &Design, layer: usize, at: P2, size: Option<P2>, others: &[P2]) ->
         d.shapes.iter().filter(move |s| s.layer == layer && !s.cut && s.pour.is_none() && matches!(s.outline, Outline::Path { .. }) == path).map(|s| (s, s.outline.polygon())).filter(|(_, p)| on(p, at))
     };
     let size = |p: &[P2]| { let (lo, hi) = bounds(p); [hi[0] - lo[0], hi[1] - lo[1]] };
-    let pad = drawn(false).map(|(_, p)| p).filter(|p| size(p).iter().all(|s| *s <= PAD) && !others.iter().any(|q| on(p, *q))).min_by(|a, b| area(a).abs().total_cmp(&area(b).abs()));
+    let pad = drawn(false).map(|(_, p)| p).filter(|p| size(p).iter().all(|s| *s <= PAD) && !shared(&|q| on(p, q))).min_by(|a, b| area(a).abs().total_cmp(&area(b).abs()));
     if let Some(p) = pad {
         let s = size(&p);
         return (p, format!("pad {} x {}", d.unit.bare(s[0]), d.unit.len(s[1])));
@@ -266,7 +267,7 @@ fn landing(d: &Design, layer: usize, at: P2, size: Option<P2>, others: &[P2]) ->
     if let Some(v) = d.vias.iter().find(|v| v.span.0 <= layer && layer <= v.span.1 && dist(v.at, at) <= v.pad / 2.0) {
         return (circle(v.at, v.pad / 2.0), format!("via pad {}", d.unit.len(v.pad)));
     }
-    let width = drawn(true).filter_map(|(s, _)| if let Outline::Path { width, .. } = s.outline { Some(width) } else { None }).fold(DISC, f64::min);
+    let width = drawn(true).filter_map(|(s, _)| if let Outline::Path { width, .. } = s.outline { Some(width) } else { None }).fold(DISC, f64::min).min(most);
     (circle(at, width / 2.0), format!("disc {}", d.unit.len(width)))
 }
 
@@ -543,8 +544,9 @@ fn read_terminals(d: &Design, a: &Args, p: &Params, scale: f64) -> Result<Vec<Te
                 (None, Some(a)) => Drive::Amps(value(a, p, "a")?),
                 _ => return Err("give either v (volts it is held at; its current is worked out) or a (amps it draws; negative feeds in), not both. For the resistance between two points: \"v\": 0 at one, \"a\": 1 at the other".into()),
             };
+            let layer = d.stack.find(&t.layer)?;
             let point = |v: &Value| match v.as_array().map(Vec::as_slice) {
-                Some([x, y]) => Ok([len(x, "at")?, len(y, "at")?]),
+                Some([x, y]) => Ok(d.drawn_in(layer, [len(x, "at")?, len(y, "at")?])),
                 _ => Err("at is [x, y], or a list of those for several pins".to_owned()),
             };
             let points = |v: &Value| match v.as_array() {
@@ -561,7 +563,7 @@ fn read_terminals(d: &Design, a: &Args, p: &Params, scale: f64) -> Result<Vec<Te
             if size.is_some_and(|s| !(s[0] > 0.0 && s[1] >= 0.0)) {
                 return Err("size must be positive".into());
             }
-            let (name, layer) = (t.name.unwrap_or_else(|| format!("T{}", i + 1)), d.stack.find(&t.layer)?);
+            let name = t.name.unwrap_or_else(|| format!("T{}", i + 1));
             // Pins on different nets would be shorted by the part.
             let net = |p: &P2| net_at(d, layer, *p);
             let same = |l: &[P2]| l.iter().find_map(|p| net(p).filter(|n| net(&l[0]).is_some_and(|m| m != *n)));
@@ -665,7 +667,7 @@ fn work(v: &Value, look: bool, stop: &(dyn Fn() -> bool + Sync)) -> Result<Repor
     // The first pin of each terminal goes by the number of the terminal.
     for (i, at, t) in ends.iter().enumerate().map(|(i, t)| (i, t.at[0], t)).chain(ends.iter().enumerate().flat_map(|(i, t)| t.at[1..].iter().map(move |p| (i, *p, t)))) {
         let others: Vec<P2> = ends.iter().enumerate().filter(|(j, o)| *j != i && o.layer == t.layer).flat_map(|o| o.1.at.clone()).collect();
-        let (poly, what) = landing(&d, t.layer, at, t.size, &others);
+        let (poly, what) = landing(&d, t.layer, at, t.size, &|on| others.iter().any(|q| on(*q)), DISC);
         if contacts.len() >= ends.len() {
             shorts.push([i, contacts.len()]);
         }
@@ -682,8 +684,11 @@ fn work(v: &Value, look: bool, stop: &(dyn Fn() -> bool + Sync)) -> Result<Repor
         if matches!(q.element, Element::L { .. }) {
             coils.push((q.name.as_str(), i));
         }
-        for at in [q.from, q.to] {
-            contacts.push(Contact { piece: on(q.layer, at, &q.name)?, poly: landing(&d, q.layer, at, None, &[]).0, what: String::new(), of: None });
+        // Its two ends must stay apart, and it must not join terminals that share a piece of copper.
+        let long = dist(q.from, q.to);
+        for (at, far) in [(q.from, q.to), (q.to, q.from)] {
+            let shared = |on: &dyn Fn(P2) -> bool| on(far) || ends.iter().filter(|t| t.layer == q.layer && t.at.iter().any(|p| on(*p))).count() > 1;
+            contacts.push(Contact { piece: on(q.layer, at, &q.name)?, poly: landing(&d, q.layer, at, None, &shared, if long < DISC { 0.8 * long } else { DISC }).0, what: q.name.clone(), of: None });
         }
         if ohm > 0.0 { links.push(Link { ends: [i, i + 1], ohm, what: What::Part }) } else { shorts.push([i, i + 1]) }
     }
@@ -768,12 +773,27 @@ fn work(v: &Value, look: bool, stop: &(dyn Fn() -> bool + Sync)) -> Result<Repor
     let rims: Vec<Vec<P2>> = contacts.iter().map(|c| c.poly.clone()).chain(barrels.iter().map(|b| rim(b.0))).collect();
     let touch = |a: usize, b: usize| home(a) == home(b) && (rims[a].iter().any(|p| inside(&rims[b], *p)) || rims[b].iter().any(|p| inside(&rims[a], *p)));
     let mut one: Vec<usize> = (0..rims.len()).collect();
+    let mut joined = one.clone();
     for a in (0..contacts.len()).filter(|a| live[home(*a)]) {
         for b in (a + 1..rims.len()).filter(|b| touch(a, *b)) {
             if let (Some(i), Some(j)) = (contacts[a].of, contacts.get(b).and_then(|c| c.of)) && i != j {
                 return Err(format!("the contacts of {} ({}) and {} ({}) overlap; give them a smaller size", ends[i].name, contacts[a].what, ends[j].name, contacts[b].what));
             }
             shorts.push([a, b]);
+            let (a, b) = (root(&mut joined, a), root(&mut joined, b));
+            joined[a] = b;
+        }
+    }
+    // Contacts of parts lie where they must, so they may still bridge what is close.
+    for q in 0..contacts.len() {
+        if let Some(i) = contacts[q].of && let Some(j) = (0..q).filter_map(|p| contacts[p].of.filter(|j| *j != i && root(&mut joined, p) == root(&mut joined, q))).next() {
+            let by = (0..contacts.len()).find(|p| contacts[*p].of.is_none() && root(&mut joined, *p) == root(&mut joined, q)).map_or("a via", |p| contacts[p].what.as_str());
+            return Err(format!("the contacts of {} and {} both overlap {by}, which would short them; give them a smaller size", ends[j].name, ends[i].name));
+        }
+    }
+    for l in links.iter().filter(|l| matches!(l.what, What::Part)) {
+        if root(&mut joined, l.ends[0]) == root(&mut joined, l.ends[1]) {
+            out.notes.push(format!("the ends of {} lie on one contact, which bridges it, so it does nothing", contacts[l.ends[0]].what));
         }
     }
     if look {
@@ -1337,6 +1357,24 @@ mod tests {
             let (a, b) = rail(at, back, more);
             assert!(a == b && (want.is_empty() && a.is_empty() || !want.is_empty() && a.contains(want)), "{want}: {a} | {b}");
         }
+    }
+
+    /// The contacts of parts are a guess, which must short nothing, and terminals go with edges that
+    /// `widen` moves in.
+    #[test]
+    fn guessed_contacts_short_nothing() {
+        let ohms = |mut d: Value, bare: bool| {
+            if bare { d["parts"] = json!([]) }
+            analyze(&d, &|| false).unwrap().ohms[0].2 * 1e3
+        };
+        let pad = json!({"stackup": [{"copper": "top", "t": 0.035}, {"er": 4.3, "h": 1.0}, {"copper": "bot", "t": 0.035}], "copper": [{"layer": "top", "rect": [0, 0, 5, 1], "net": "A"}, {"layer": "top", "rect": [5.5, 0, 6.5, 1], "net": "B"}], "vias": [], "parts": [{"name": "R1", "layer": "top", "from": [5, 0.5], "to": [5.5, 0.5], "r": 10}], "dc": {"terminals": [{"name": "S", "at": [0.2, 0.5], "layer": "top", "v": 1}, {"name": "L", "at": [4.8, 0.5], "layer": "top", "a": 1}]}});
+        let slot = json!({"stackup": [{"copper": "top", "t": 0.035}, {"er": 4.3, "h": 1.0}, {"copper": "bot", "t": 0.035}], "copper": [{"layer": "top", "net": "A", "path": [[0, 0], [0, 20], [1.3, 20], [1.3, 0]], "width": 1}], "vias": [], "parts": [{"name": "R1", "layer": "top", "from": [0.5, 2], "to": [0.8, 2], "r": 100}], "dc": {"terminals": [{"name": "S", "at": [0, 0], "layer": "top", "v": 0}, {"name": "L", "at": [1.3, 0], "layer": "top", "a": 1}]}});
+        for (d, want) in [(pad, 1.83), (slot, 19.4)] {
+            let (with, without) = (ohms(d.clone(), false), ohms(d, true));
+            assert!((with / want - 1.0).abs() < 0.01 && (with / without - 1.0).abs() < 0.01, "{with} {without}");
+        }
+        let thin = json!({"stackup": [{"copper": "top", "t": 0.035}, {"er": 4.3, "h": 1.0}, {"copper": "bot", "t": 0.035}], "copper": [{"layer": "top", "net": "A", "path": [[0, 0], [100, 0]], "width": 1}], "vias": [], "parts": [], "widen": -0.03, "dc": {"terminals": [{"name": "S", "at": [0, 0], "layer": "top", "v": 1}, {"name": "L", "at": [100, 0], "layer": "top", "a": 1}]}});
+        assert!((ohms(thin, false) / 50.3 - 1.0).abs() < 0.01);
     }
 
     /// What a verdict on the drop may say, and copper that a glance would miss.
