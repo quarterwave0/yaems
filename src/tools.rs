@@ -984,7 +984,7 @@ fn optimize_with(a: OptimizeArgs, stop: Stop) -> ToolResult {
     start.check_pairs(&l.pairs)?;
     let mut search = Search::new(&start, &l.goals, &l.pairs)?;
     let (once, size) = (start.seconds, start.size());
-    let big = size >= SMALL || gigabytes(size) * n as f64 > crate::compute::memory().max(crate::compute::ALWAYS);
+    let big = size >= SMALL || whole(size) * n as f64 > crate::compute::memory().max(crate::compute::ALWAYS);
     let mut best = search.point(vec![0.0; n], start);
     let bounds: Vec<(f64, f64)> = knobs.iter().map(|k| (k.change(k.bounds.0), k.change(k.bounds.1))).collect();
     let mut why = String::new();
@@ -1207,7 +1207,7 @@ fn pattern(r: &Results, a: &PatternArgs) -> ToolResult {
         // Waves returning to the ports, from all that are driven.
         let (n, m) = (r.ports.len(), r.matrix(f));
         let back: f64 = (0..n).map(|i| waves.iter().map(|w| m[i * n + w.0] * w.1).sum::<faer::c64>().norm_sqr()).sum();
-        let taken = (1.0 - back).max(1e-9);
+        let taken = r.taken(f, 1.0 - back, e.power());
         let gain = 4.0 * std::f64::consts::PI / taken;
         write!(out, "driven together at {} GHz: Eff {:.0}%, Total {:.0}% with mismatch and coupling; Gain {:.1} dBi {}", num(f / 1e9), 100.0 * e.power() / taken, 100.0 * e.power(), antenna::dbi(e.peak().0 * gain), e.describe()).unwrap();
         if e.power() > 1.02 * taken + 1e-4 {
