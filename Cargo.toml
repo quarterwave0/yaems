@@ -1,6 +1,6 @@
 [package]
 name = "yaems"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "Yet another electromagnetics simulator: agent-first 2.5D RF simulation for PCBs over MCP"
 license = "MIT"
