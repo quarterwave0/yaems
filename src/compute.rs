@@ -87,14 +87,15 @@ impl Drop for Room {
 
 /// What work of so many GB may really take. A solve is counted by its matrix, and its tables and what the
 /// GPU keeps add up to 0.2 GB: little for one alone, but not for several at once.
-fn really(gb: f64) -> f64 {
+pub fn really(gb: f64) -> f64 {
     gb + (0.5 * gb).min(0.25)
 }
 
 /// Set aside `gb` of memory. Calls run side by side, and each may fit alone but not all together, so
-/// this waits for others to finish, at most until `late`. Err with the GB there are if it never fits.
+/// this waits for others to finish, at most until `late`. Err with the GB there are if it does not fit
+/// even alone, and without if it was late.
 /// Must not be called from several threads of one call, which would wait for each other.
-pub fn reserve(gb: f64, late: &dyn Fn() -> bool) -> Result<Room, f64> {
+pub fn reserve(gb: f64, late: &dyn Fn() -> bool) -> Result<Room, Option<f64>> {
     let mut taken = TAKEN.lock().unwrap();
     loop {
         // What others have filled is no longer free either, so this is on the safe side.
@@ -105,7 +106,7 @@ pub fn reserve(gb: f64, late: &dyn Fn() -> bool) -> Result<Room, f64> {
             return Ok(Room(really(gb)));
         }
         if alone || late() {
-            return Err(has);
+            return Err(alone.then_some(has));
         }
         taken = GIVEN_BACK.wait_timeout(taken, Duration::from_millis(200)).unwrap().0;
     }
@@ -239,7 +240,11 @@ mod tests {
             }
         });
         assert_eq!(most.load(SeqCst), 1);
-        assert!(reserve(1e9, &|| true).is_err());
+        // Waits for other tests first, as only alone it is known never to fit.
+        assert!(reserve(1e9, &|| false).is_err_and(|has| has.is_some()));
+        // Late is not too large: it would have fitted alone.
+        let _other = reserve(0.7 * ALWAYS.max(memory()), &|| false).unwrap_or_else(|_| panic!("fits alone"));
+        assert!(reserve(0.7 * ALWAYS.max(memory()), &|| true).is_err_and(|has| has.is_none()));
     }
 
     /// Each needs more than half the memory and works on many threads while the others wait for it.

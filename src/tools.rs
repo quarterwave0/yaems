@@ -440,6 +440,9 @@ fn run(v: &Value, a: &SimArgs, left: f64, stop: Stop) -> Result<Run, String> {
     }
 }
 
+/// How the error of a solve begins that got no memory in time.
+const BUSY: &str = "waited for memory";
+
 /// How much finer than the usual mesh at signoff, step by step. Smaller steps change too little to
 /// tell anything.
 const LEVELS: [f64; 4] = [1.0, 1.4, 2.0, 2.8];
@@ -465,7 +468,7 @@ fn signoff(v: &Value, a: &SimArgs, left: f64, stop: Stop) -> Result<Run, String>
                 why = match &e {
                     // Or of the way of a via through the planes, which the error names first.
                     e if e.contains("too large for the memory") => "a finer mesh would be too large".into(),
-                    e if e.contains("needs about") => TIME.into(),
+                    e if e.contains("needs about") || e.contains(BUSY) => TIME.into(),
                     e => format!("a finer mesh failed: {e}"),
                 };
                 break;
@@ -515,7 +518,7 @@ fn whole(unknowns: usize) -> f64 {
 
 /// How many simulations of `size` unknowns go side by side in `gb` of memory.
 fn abreast(size: usize, gb: f64) -> usize {
-    if size < SMALL { ((gb / whole(size)) as usize).max(1) } else { 1 }
+    if size < SMALL { ((gb / crate::compute::really(whole(size))) as usize).max(1) } else { 1 }
 }
 
 /// Do this for each, as many side by side as solves of `size` unknowns fit in memory, or one after
@@ -526,7 +529,7 @@ fn each<T: Sync, R: Send>(list: &[T], size: usize, a: &SimArgs, one: impl Fn(&T,
     let mut out = vec![];
     for l in list.chunks(fit) {
         // Other calls may have taken the memory meanwhile.
-        let room = if l.len() > 1 { crate::compute::reserve(whole(size) * l.len() as f64, &|| true).ok() } else { None };
+        let room = if l.len() > 1 { crate::compute::reserve(crate::compute::really(whole(size)) * l.len() as f64, &|| true).ok() } else { None };
         out.extend(if room.is_some() { l.par_iter().map(|x| one(x, &together)).collect::<Result<Vec<R>, String>>() } else { l.iter().map(|x| one(x, a)).collect() }?);
     }
     Ok(out)
@@ -572,7 +575,8 @@ fn one(v: &Value, a: &SimArgs, detail: Option<f64>, left: f64, stop: Stop) -> Re
         } else {
             match crate::compute::reserve(needs, &|| stop() || t.elapsed().as_secs_f64() > left) {
                 Ok(r) => { room.set(Some(r)); Ok(()) }
-                Err(has) => small(has),
+                Err(Some(has)) => small(has),
+                Err(None) => Err(format!("{BUSY} until max_s ran out: this needs {needs:.1} GB beside other simulations. Raise max_s, or wait for them to finish")),
             }
         }
     });
@@ -687,7 +691,12 @@ fn simulate_with(mut a: SimArgs, stop: Stop) -> ToolResult {
                 Run::Done { r, key, cached } => {
                     let mut out = full_report(&l, &r, &key, &id, cached, &params)?;
                     if let Some(f) = vary {
-                        out += &fab::check(&l, &v, &r, &f, &a, max_s - t.elapsed().as_secs_f64(), stop)?;
+                        match fab::check(&l, &v, &r, &f, &a, max_s - t.elapsed().as_secs_f64(), stop) {
+                            Ok(s) => out += &s,
+                            Err(e) if stop() => return Err(e),
+                            // The board as drawn was solved all the same.
+                            Err(e) => write!(out, "\nfactory variation NOT CHECKED: {e}").unwrap(),
+                        }
                     } else if passes_signoff(&l, &r) {
                         write!(out, "\n{}", fab::UNCHECKED).unwrap();
                     }
@@ -1366,8 +1375,8 @@ mod tests {
         assert!(run(10).iter().enumerate().all(|(k, r)| *r == (k, true)));
         // Each keeps the machine busy by itself, or the first failed and none knows how large they are.
         assert!(run(SMALL).iter().chain(&run(usize::MAX)).all(|r| !r.1));
-        // As many as fit, not all or none. Other tests hold memory, so this goes by a given amount.
-        assert_eq!([(SMALL - 1, 1.0), (SMALL - 1, 0.1), (1000, 1.0), (SMALL, 100.0)].map(|(n, gb)| abreast(n, gb)), [3, 1, 6, 1]);
+        // As many as fit with what each takes beside its matrix, not all or none. Other tests hold memory, so this goes by a given amount.
+        assert_eq!([(SMALL - 1, 1.0), (SMALL - 1, 0.1), (1000, 1.0), (SMALL, 100.0)].map(|(n, gb)| abreast(n, gb)), [2, 1, 4, 1]);
         assert_eq!(each(&list, 10, &a, |i, _| if *i == 7 { Err("seven".into()) } else { Ok(()) }).unwrap_err(), "seven");
     }
 

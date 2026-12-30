@@ -213,7 +213,7 @@ impl Problem {
         // Many lines are solved side by side, in several versions each. This does not wait, as the
         // work it would wait for may be on this very thread.
         let gb = 64e-9 * (n as f64).powi(2);
-        let room = if n > 1000 && !self.aside { Some(crate::compute::reserve(gb, &|| true).map_err(|has| format!("{FULL}: this line takes {gb:.1} GB for each of several solves, and {has:.1} GB may be used in all. Its dimensions are far apart; check them, or wait for other simulations"))?) } else { None };
+        let room = if n > 1000 && !self.aside { Some(crate::compute::reserve(gb, &|| true).map_err(|has| format!("{FULL}: this line takes {gb:.1} GB for each of several solves, and {:.1} GB may be used in all. Its dimensions are far apart; check them, or wait for other simulations", has.unwrap_or_else(crate::compute::memory)))?) } else { None };
         let (mut direct, mut mirror) = (vec![0.0; n * n], vec![0.0; n * n]);
         direct.par_chunks_mut(n).zip(mirror.par_chunks_mut(n)).enumerate().with_min_len(8).for_each(|(i, (d, m))| {
             let p = &panels[i];
