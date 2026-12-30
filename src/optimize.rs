@@ -325,8 +325,11 @@ mod tests {
         assert!(!out.contains("already met") && out.contains("goals: 0/1 pass"), "{out}");
         let out = ask(json!({"design": line, "vary": {"no": [2, 4], "w": [1.05, 1.09]}}));
         assert!(!out.contains("no 3 ->") && out.contains("no effect at all"), "{out}");
-        // Out of time, what was found so far still comes back.
-        let out = ask(json!({"design": "examples/hairpin.json", "vary": ["arm", "s12", "s23", "t"], "goals": [{"s":"S21","from_ghz":2.4,"to_ghz":2.4835,"min_db":-2}], "max_s": 0.7}));
+        // Out of time, what was found so far still comes back: here the start, solved before so that a
+        // slow machine has it too.
+        let goals = json!([{"s":"S21","from_ghz":2.4,"to_ghz":2.4835,"min_db":-2}]);
+        crate::tools::call("simulate", &json!({"design": "examples/hairpin.json", "goals": goals}), &|| false).unwrap().unwrap();
+        let out = ask(json!({"design": "examples/hairpin.json", "vary": ["arm", "s12", "s23", "t"], "goals": goals, "max_s": 0.7}));
         assert!(out.contains("max_s") && out.contains("result r_") && !out.contains("out of reach"), "{out}");
         let e = crate::tools::call("optimize", &json!({"design": "tests/boards/stub_notch/design.json", "vary": ["ytip"], "goals": [{"s":"S11","max_db":-10}]}), &|| false).unwrap().unwrap_err();
         assert!(e.contains("ytip is the expression"), "{e}");
