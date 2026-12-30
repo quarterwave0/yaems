@@ -142,7 +142,7 @@ fn line_tool(args: &Value, stop: Stop) -> ToolResult {
             Err(e) => writeln!(out, "FAILED {e}").unwrap(),
         }
     }
-    for d in stack.doubts() {
+    for d in stack.doubts(design::Unit::of(scale)) {
         writeln!(out, "warning: {d}").unwrap();
     }
     for (n, who) in &notes {
@@ -184,13 +184,17 @@ fn one_line(stack: &Stack, spec: &LineSpec, f_ghz: f64, scale: f64, unit: &str, 
     if let Some(&var) = unknown.first() {
         let z = target.ok_or(format!("{} is \"?\" but there is no target; give z0 or zdiff", var.name()))?;
         let hi = (30.0 * min).max(if var == Var::W { 15.0 } else { 5.0 });
-        g = line::synthesize(stack, &g, f, var, z, (min, hi)).map_err(|e| e + if var == Var::W { "" } else { "; w has the strongest effect" })?;
+        g = line::synthesize(stack, &g, f, var, z, (min, hi), design::Unit::of(scale)).map_err(|e| e + if var == Var::W { "" } else { "; w has the strongest effect" })?;
     }
     if unknown.is_empty() && let Some(z) = target {
         notes.push(format!("the {z} ohm target was not used, as every dimension is given; set one to \"?\" to solve for it"));
     }
     let l = line::analyze(stack, &g, f)?;
     notes.extend(l.notes.iter().cloned());
+    let m = main_mode(&l);
+    if m.zc.im.abs() > 0.15 * m.zc.re {
+        notes.push(format!("at {f_ghz} GHz the resistance of the copper matters as much as its inductance. Impedance, loss and eeff are those of a line with little loss; the true impedance is {:.0} {} j{:.0} ohm", m.zc.re, if m.zc.im < 0.0 { "-" } else { "+" }, m.zc.im.abs()));
+    }
     let mut row = String::new();
     write!(row, "w {}", num(g.w / scale)).unwrap();
     for (n, v) in [("s", g.s), ("gap", g.gap)] {
@@ -202,7 +206,10 @@ fn one_line(stack: &Stack, spec: &LineSpec, f_ghz: f64, scale: f64, unit: &str, 
     let mut slopes = vec![];
     for (var, v) in [(Var::W, Some(g.w)), (Var::S, g.s), (Var::Gap, g.gap)] {
         if v.is_some() {
-            slopes.push(format!("d{} {:+.0}", var.name(), line::slope(stack, &g, f, var)? * scale));
+            let k = line::slope(stack, &g, f, var)? * scale;
+            // Two figures at least, as an ohm per um is much.
+            let digits = if k == 0.0 { 0 } else { (1 - k.abs().log10().floor() as i32).clamp(0, 6) as usize };
+            slopes.push(format!("d{} {k:+.digits$}", var.name()));
         }
     }
     write!(row, " | ohm/{unit}: {}", slopes.join(", ")).unwrap();
@@ -506,30 +513,20 @@ fn signoff(v: &Value, a: &SimArgs, left: f64, stop: Stop) -> Result<Run, String>
     Ok(Run::Done { r, key, cached: false })
 }
 
-/// GB of memory a solve takes: 32 bytes per unknown squared.
-fn gigabytes(unknowns: usize) -> f64 {
-    32e-9 * (unknowns as f64).powi(2)
+/// How many simulations of `size` unknowns and GB go side by side in `gb` of memory.
+fn abreast(size: (usize, f64), gb: f64) -> usize {
+    if size.0 < SMALL { ((gb / size.1) as usize).max(1) } else { 1 }
 }
 
-/// GB for a whole simulation, which solves small systems at five frequencies at once.
-fn whole(unknowns: usize) -> f64 {
-    gigabytes(unknowns) * if unknowns < crate::sim::AT_ONCE { 5.0 } else { 1.0 }
-}
-
-/// How many simulations of `size` unknowns go side by side in `gb` of memory.
-fn abreast(size: usize, gb: f64) -> usize {
-    if size < SMALL { ((gb / crate::compute::really(whole(size))) as usize).max(1) } else { 1 }
-}
-
-/// Do this for each, as many side by side as solves of `size` unknowns fit in memory, or one after
-/// another when each keeps the machine busy by itself. Ends at the first error.
-fn each<T: Sync, R: Send>(list: &[T], size: usize, a: &SimArgs, one: impl Fn(&T, &SimArgs) -> Result<R, String> + Sync) -> Result<Vec<R>, String> {
+/// Do this for each, as many side by side as solves of `size` unknowns and GB fit in memory, or one
+/// after another when each keeps the machine busy by itself. Ends at the first error.
+fn each<T: Sync, R: Send>(list: &[T], size: (usize, f64), a: &SimArgs, one: impl Fn(&T, &SimArgs) -> Result<R, String> + Sync) -> Result<Vec<R>, String> {
     let fit = abreast(size, crate::compute::memory().max(crate::compute::ALWAYS));
     let together = SimArgs { together: true, ..a.clone() };
     let mut out = vec![];
     for l in list.chunks(fit) {
         // Other calls may have taken the memory meanwhile.
-        let room = if l.len() > 1 { crate::compute::reserve(crate::compute::really(whole(size)) * l.len() as f64, &|| true).ok() } else { None };
+        let room = if l.len() > 1 { crate::compute::reserve(size.1 * l.len() as f64, &|| true).ok() } else { None };
         out.extend(if room.is_some() { l.par_iter().map(|x| one(x, &together)).collect::<Result<Vec<R>, String>>() } else { l.iter().map(|x| one(x, a)).collect() }?);
     }
     Ok(out)
@@ -560,12 +557,12 @@ fn one(v: &Value, a: &SimArgs, detail: Option<f64>, left: f64, stop: Stop) -> Re
     let across = (across[2] - across[0]).max(across[3] - across[1]);
     let _rest = crate::gpu::Rest;
     let m = Model::with(d, band, fidelity, detail.unwrap_or(1.0), stop, &|s| {
-        size.set(Some((s.unknowns, s.simple, s.dropped, s.rough, s.seconds, s.memory)));
+        size.set(Some((s.unknowns, s.simple, s.dropped, s.rough, s.seconds.max(size.get().map_or(0.0, |o: (_, _, _, _, f64, _)| o.4)), s.peak)));
         let needs = s.memory;
         let now = left - t.elapsed().as_secs_f64();
         let small = |has: f64| Err(format!("too large for the memory free now: {} unknowns need {needs:.1} GB, and {has:.1} GB may be used. Close other programs or wait for other simulations, {}or leave out copper far from the ports", s.unknowns, if fidelity == Fidelity::Sketch { "" } else { "use fidelity \"sketch\", " }));
         if a.dry_run {
-            Err(String::new())
+            if s.more { Ok(()) } else { Err(String::new()) }
         } else if s.seconds > now {
             Err(format!("needs about {} s ({} unknowns), over max_s ({} s left). Raise max_s, {}lower to_ghz", num(s.seconds.max(0.1).ceil()), s.unknowns, num((now.max(0.0) * 10.0).round() / 10.0), if fidelity == Fidelity::Sketch { "or " } else { "use fidelity \"sketch\", or " }))
         } else if a.together {
@@ -573,6 +570,8 @@ fn one(v: &Value, a: &SimArgs, detail: Option<f64>, left: f64, stop: Stop) -> Re
             let has = crate::compute::memory();
             if needs > crate::compute::ALWAYS && needs > has { small(has) } else { Ok(()) }
         } else {
+            // Each step in place of the one before it.
+            drop(room.take());
             match crate::compute::reserve(needs, &|| stop() || t.elapsed().as_secs_f64() > left) {
                 Ok(r) => { room.set(Some(r)); Ok(()) }
                 Err(Some(has)) => small(has),
@@ -603,6 +602,7 @@ fn one(v: &Value, a: &SimArgs, detail: Option<f64>, left: f64, stop: Stop) -> Re
             return Ok(Run::Dry(format!("valid: {unknowns} unknowns, about {} s{more}, with {with}{}", num(if fidelity == Fidelity::Signoff { 3.5 * seconds } else { seconds }.max(0.1)), notes.concat())));
         }
     }
+    let gb = size.get().map_or(0.0, |s| s.5);
     let m = m.map_err(|e| if across < 0.5 && !e.is_empty() { format!("{e}. All copper lies within {} mm: lengths are in mm unless units says otherwise", num(across)) } else { e })?;
     let asked = band;
     let mut band = band;
@@ -624,7 +624,7 @@ fn one(v: &Value, a: &SimArgs, detail: Option<f64>, left: f64, stop: Stop) -> Re
     }
     let seconds = t.elapsed().as_secs_f64();
     let port = m.port_error(band.1);
-    let mut r = Results { design: store::id('d', v), fidelity: serde_json::to_value(fidelity).unwrap().as_str().unwrap().into(), band, asked, ports, fit: s.fit, samples: s.samples, err: s.err, cut, unknowns: m.unknowns, line: Some(m.largest).filter(|l| *l > m.unknowns), seconds, notes, traces: m.traces, power: s.far.power.clone(), fields: None, shut: m.shut, cells: m.cells, check: None, loaded: Default::default() };
+    let mut r = Results { design: store::id('d', v), fidelity: serde_json::to_value(fidelity).unwrap().as_str().unwrap().into(), band, asked, ports, fit: s.fit, samples: s.samples, err: s.err, cut, unknowns: m.unknowns, line: Some(m.largest).filter(|l| *l > m.unknowns), gb, seconds, notes, traces: m.traces, power: s.far.power.clone(), fields: None, shut: m.shut, cells: m.cells, check: None, loaded: Default::default() };
     r.fields = antenna::Pattern::new(&s.far, |p| r.radiates(p)).map(|p| store::put_as(key.replacen('r', "f", 1), &serde_json::to_value(p).unwrap()));
     if let Some((id, f, share)) = r.excess() {
         r.notes.push(format!("port {id} gives off {:.0}% of the power it takes in at {} GHz; do not trust its efficiency and gain", 100.0 * share, num(f / 1e9)));
@@ -797,7 +797,7 @@ fn variants(l: &Loaded, a: &SimArgs, sets: &[Map<String, Value>], max_s: f64, st
         write!(out, "\ngoals: {}; shown is the worst value in the band and its frequency", list.join(", ")).unwrap();
     }
     let t = std::time::Instant::now();
-    let size = std::sync::atomic::AtomicUsize::new(usize::MAX);
+    let size = std::sync::Mutex::new((usize::MAX, 0.0));
     // Versions by their result, which rounding may change a little from one time to the next.
     type Same = (usize, crate::sim::Rational, std::collections::BTreeMap<String, String>);
     let same = std::sync::Mutex::new(Vec::<Same>::new());
@@ -808,7 +808,7 @@ fn variants(l: &Loaded, a: &SimArgs, sets: &[Map<String, Value>], max_s: f64, st
             Ok(match run(&v, a, max_s - t.elapsed().as_secs_f64(), stop)? {
                 Run::Dry(s) => format!(" {id}: {s}"),
                 Run::Done { r, key, .. } => {
-                    size.store(r.size(), std::sync::atomic::Ordering::Relaxed);
+                    *size.lock().unwrap() = r.size();
                     r.check_pairs(&l.pairs)?;
                     let mut line = format!(" {id} {key}:");
                     let (mut good, mut list) = (0, vec![]);
@@ -858,7 +858,7 @@ fn variants(l: &Loaded, a: &SimArgs, sets: &[Map<String, Value>], max_s: f64, st
     // The first shows how large they are.
     out += &one(&sets[0], a);
     let rest = &sets[1..];
-    let size = size.load(std::sync::atomic::Ordering::Relaxed);
+    let size = *size.lock().unwrap();
     let lines = each(rest, size, a, |s, a| if stop() { Err("cancelled".into()) } else { Ok(one(s, a)) })?;
     if stop() {
         return Err("cancelled".into());
@@ -993,7 +993,7 @@ fn optimize_with(a: OptimizeArgs, stop: Stop) -> ToolResult {
     start.check_pairs(&l.pairs)?;
     let mut search = Search::new(&start, &l.goals, &l.pairs)?;
     let (once, size) = (start.seconds, start.size());
-    let big = size >= SMALL || whole(size) * n as f64 > crate::compute::memory().max(crate::compute::ALWAYS);
+    let big = size.0 >= SMALL || size.1 * n as f64 > crate::compute::memory().max(crate::compute::ALWAYS);
     let mut best = search.point(vec![0.0; n], start);
     let bounds: Vec<(f64, f64)> = knobs.iter().map(|k| (k.change(k.bounds.0), k.change(k.bounds.1))).collect();
     let mut why = String::new();
@@ -1023,7 +1023,7 @@ fn optimize_with(a: OptimizeArgs, stop: Stop) -> ToolResult {
     };
     // Large boards settle for less. By size and not by the clock, so that a slow or busy computer
     // ends with the same design.
-    let enough = if size < SMALL { 3.0 } else { 0.5 };
+    let enough = if size.0 < SMALL { 3.0 } else { 0.5 };
     let round = if once > 3.0 { once * n as f64 } else { 2.0 * once };
     let start = search.worst(&best);
     if start < enough {
@@ -1370,14 +1370,14 @@ mod tests {
     fn as_many_side_by_side_as_fit() {
         let a: SimArgs = args::read(&json!({"design": 0})).unwrap();
         let list: Vec<usize> = (0..30).collect();
-        let run = |size: usize| each(&list, size, &a, |i, a| Ok((*i, a.together))).unwrap();
+        let run = |size: usize| each(&list, (size, 0.01), &a, |i, a| Ok((*i, a.together))).unwrap();
         // In order, and small ones together.
         assert!(run(10).iter().enumerate().all(|(k, r)| *r == (k, true)));
         // Each keeps the machine busy by itself, or the first failed and none knows how large they are.
         assert!(run(SMALL).iter().chain(&run(usize::MAX)).all(|r| !r.1));
-        // As many as fit with what each takes beside its matrix, not all or none. Other tests hold memory, so this goes by a given amount.
-        assert_eq!([(SMALL - 1, 1.0), (SMALL - 1, 0.1), (1000, 1.0), (SMALL, 100.0)].map(|(n, gb)| abreast(n, gb)), [2, 1, 4, 1]);
-        assert_eq!(each(&list, 10, &a, |i, _| if *i == 7 { Err("seven".into()) } else { Ok(()) }).unwrap_err(), "seven");
+        // As many as fit, not all or none. Other tests hold memory, so this goes by a given amount.
+        assert_eq!([(SMALL - 1, 1.0), (SMALL - 1, 0.1), (1000, 1.7), (SMALL, 100.0)].map(|(n, gb)| abreast((n, 0.4), gb)), [2, 1, 4, 1]);
+        assert_eq!(each(&list, (10, 0.01), &a, |i, _| if *i == 7 { Err("seven".into()) } else { Ok(()) }).unwrap_err(), "seven");
     }
 
     /// What signoff says about its own error must hold against a mesh much finer still.

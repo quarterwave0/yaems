@@ -29,6 +29,9 @@ pub struct Results {
     /// Those of a line that calibrates a port, where it is larger than the board.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line: Option<usize>,
+    /// GB that it took at most, or 0 if stored by a version that did not say.
+    #[serde(default)]
+    pub gb: f64,
     pub seconds: f64,
     pub notes: Vec<String>,
     /// Port, width in mm, impedance of the port traces that stand alone.
@@ -276,9 +279,11 @@ impl Results {
         }
     }
 
-    /// What decides on the memory and time of another solve like this one.
-    pub fn size(&self) -> usize {
-        self.line.unwrap_or(self.unknowns)
+    /// Unknowns and GB of another solve like this one.
+    pub fn size(&self) -> (usize, f64) {
+        let n = self.line.unwrap_or(self.unknowns);
+        let guess = 0.2 + 32e-9 * (n as f64).powi(2) * if n < crate::sim::AT_ONCE { 5.0 } else { 1.0 };
+        (n, if self.gb > 0.0 { self.gb } else { guess })
     }
 
     pub fn check_pairs(&self, pairs: &[[u32; 2]]) -> Result<(), String> {
@@ -685,7 +690,7 @@ mod tests {
         for (i, j) in [(2, 0), (0, 2), (3, 1), (1, 3)] {
             m[i * 4 + j] = c64::new(0.5, 0.0);
         }
-        Results { design: "d".into(), fidelity: "design".into(), band: (1e9, 1e9), asked: (1e9, 1e9), ports: vec![(1, 45.0), (2, 45.0), (3, 45.0), (4, 45.0)], fit: Rational::fit(&[1e9], &[m]), samples: vec![1e9], err: 0.0, cut: false, unknowns: 0, line: None, seconds: 0.0, power: Power::default(), fields: None, shut: [false; 2], cells: 24.0, check: None, loaded: OnceLock::new(), traces: vec![], notes: vec![] }
+        Results { design: "d".into(), fidelity: "design".into(), band: (1e9, 1e9), asked: (1e9, 1e9), ports: vec![(1, 45.0), (2, 45.0), (3, 45.0), (4, 45.0)], fit: Rational::fit(&[1e9], &[m]), samples: vec![1e9], err: 0.0, cut: false, unknowns: 0, line: None, gb: 0.0, seconds: 0.0, power: Power::default(), fields: None, shut: [false; 2], cells: 24.0, check: None, loaded: OnceLock::new(), traces: vec![], notes: vec![] }
     }
 
     /// What a line takes in is so little that it may come out below zero between solved points.

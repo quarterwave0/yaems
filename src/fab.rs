@@ -76,10 +76,11 @@ struct Ranges {
 impl Ranges {
     fn new(f: &Fab, v: &Value) -> Result<Self, String> {
         let scale = design::scale_of(v)?;
+        let unit = design::Unit::of(scale);
         let width = f.width.unwrap_or(WIDTH / scale);
         let mut text = vec![];
         if width > 0.0 {
-            text.push(format!("trace width +-{} mm, each edge +-{} mm ({})", num(width * scale), num(width * scale / 2.0), if f.width.is_some() { "as given" } else { "our default, 1 mil on 1 oz copper; not your fab's figure" }));
+            text.push(format!("trace width +-{}, each edge +-{} ({})", unit.fine(width * scale), unit.fine(width * scale / 2.0), if f.width.is_some() { "as given" } else { "our default, 1 mil on 1 oz copper; not your fab's figure" }));
         }
         let (mut er, mut h) = (vec![], vec![]);
         // Kinds of laminate in use, for RF and others: those with an er to vary, and all.
@@ -377,8 +378,6 @@ pub fn check(l: &Loaded, v: &Value, drawn: &Results, f: &Fab, a: &SimArgs, left:
     let (alone, together) = (|g: usize| margin(&hurt[g]), |g: usize| margin(&most[g]));
     let of = |firmed: &[Solved], g: usize, need: &[Off]| worst(firmed, g, need).map(|s| (s.off, s.key.clone(), s.goals[g]));
     let held = |combined: &[Solved], g: usize| covers(alone(g), together(g), of(combined, g, &need[g][0]).is_some_and(|w| w.2.holds()));
-    // Models of vias through planes come on top, six at once of up to 0.2 GB.
-    let gb = super::whole(drawn.size()) + if v["vias"].as_array().is_some_and(|l| !l.is_empty()) { 1.2 } else { 0.0 };
     let (mut combined, mut firmed, mut tried): (Vec<Solved>, Vec<Solved>, Vec<Off>) = (vec![], vec![], vec![]);
     // Round by round: for each goal the next that may be the worst, until one is bad enough that the
     // others, which look better, no longer matter. All of a round are needed, so they go side by side.
@@ -400,7 +399,7 @@ pub fn check(l: &Loaded, v: &Value, drawn: &Results, f: &Fab, a: &SimArgs, left:
             break;
         }
         let list = [joint.clone(), one].concat();
-        let runs = crate::compute::side_by_side(&list, gb, |o| (*o, solve(o, a)));
+        let runs = crate::compute::side_by_side(&list, drawn.size().1, |o| (*o, solve(o, a)));
         if stop() {
             return Err("cancelled".into());
         }
@@ -643,7 +642,7 @@ mod tests {
         let v = json!({"units": "mil", "params": {"x": 1}, "widen": "x/2", "stackup": [{"er":3.5,"h":1,"mask":true},{"copper":"top"},{"er":3.66,"tand":0.0037,"h":20},{"copper":"in"},{"er":1.0,"h":40},{"er":1.02,"tand":0.02,"h":8},{"copper":"gnd","plane":true}]});
         let r = Ranges::new(&Fab::default(), &v).unwrap();
         assert!((r.width - 0.025 / 0.0254).abs() < 1e-9 && r.er == [(2, 2.0), (5, 5.0)] && r.h == [(2, 7.5), (4, 10.0), (5, 10.0)]);
-        assert!(r.text.contains("trace width +-0.025 mm, each edge +-0.0125 mm") && r.text.contains("RF laminates") && r.text.contains("FR-4"), "{}", r.text);
+        assert!(r.text.contains("trace width +-0.984 mil, each edge +-0.492 mil") && r.text.contains("RF laminates") && r.text.contains("FR-4"), "{}", r.text);
         let w = r.apply(&v, &[1, -1, 1]).unwrap();
         assert!((w["widen"].as_f64().unwrap() - 0.5 - r.width).abs() < 1e-8);
         assert_eq!((&w["stackup"][2]["er"], &w["stackup"][2]["h"], &w["stackup"][5]["er"], &w["stackup"][0]), (&json!(3.5868), &json!(21.5), &json!(1.0), &v["stackup"][0]));

@@ -128,7 +128,7 @@ fn synthesis_round_trips_and_flip_is_symmetric() {
         {"er":4.5,"h":1.0},{"copper":"l3","plane":true},{"er":4.3,"tand":0.02,"h":0.2},{"copper":"bot"},{"er":3.5,"tand":0.02,"h":0.02,"mask":true}]));
     for (g, z) in [(geom(0.3, None, None), 50.0), (geom(0.2, Some(0.15), None), 90.0), (geom(0.3, None, Some(0.2)), 50.0), (geom(0.15, Some(0.15), Some(0.2)), 100.0)] {
         let t0 = std::time::Instant::now();
-        let got = synthesize(&st, &g, 2.4e9, Var::W, z, (0.05, 3.0)).unwrap();
+        let got = synthesize(&st, &g, 2.4e9, Var::W, z, (0.05, 3.0), crate::design::Unit::of(1.0)).unwrap();
         let dt = t0.elapsed();
         let l = analyze(&st, &got, 2.4e9).unwrap();
         println!("w {:.4} -> {:.3} err {:.2e} {:?}", got.w, l.target_z(), l.err, dt);

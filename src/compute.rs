@@ -85,12 +85,6 @@ impl Drop for Room {
     }
 }
 
-/// What work of so many GB may really take. A solve is counted by its matrix, and its tables and what the
-/// GPU keeps add up to 0.2 GB: little for one alone, but not for several at once.
-pub fn really(gb: f64) -> f64 {
-    gb + (0.5 * gb).min(0.25)
-}
-
 /// Set aside `gb` of memory. Calls run side by side, and each may fit alone but not all together, so
 /// this waits for others to finish, at most until `late`. Err with the GB there are if it does not fit
 /// even alone, and without if it was late.
@@ -101,9 +95,9 @@ pub fn reserve(gb: f64, late: &dyn Fn() -> bool) -> Result<Room, Option<f64>> {
         // What others have filled is no longer free either, so this is on the safe side.
         let has = memory();
         let alone = *taken < 1e-9;
-        if if alone { gb } else { *taken + really(gb) } <= has.max(ALWAYS) {
-            *taken += really(gb);
-            return Ok(Room(really(gb)));
+        if *taken + gb <= has.max(ALWAYS) {
+            *taken += gb;
+            return Ok(Room(gb));
         }
         if alone || late() {
             return Err(alone.then_some(has));
@@ -158,7 +152,7 @@ const ABREAST: usize = 4;
 /// already holds some. Should one need more after all, it takes turns by `reserve`. Each has a thread
 /// of its own, as separate calls have: one of rayon's that waits may hold up the very work it waits for.
 pub fn side_by_side<T: Sync, R: Send>(list: &[T], gb: f64, one: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    let fit = (memory().max(ALWAYS) / really(gb)) as usize;
+    let fit = (memory().max(ALWAYS) / gb) as usize;
     let most = ABREAST.min(threads() / 2).min(fit).max(1);
     // Threads set aside for this call are shared out. Else all draw on the same.
     let own = rayon::current_thread_index().is_some();

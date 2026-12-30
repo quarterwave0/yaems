@@ -418,7 +418,7 @@ pub fn slope(stack: &Stack, g: &Geometry, f_hz: f64, var: Var) -> Result<f64, St
 }
 
 /// Find the dimension that gives `target` ohms (Z0, or Zdiff for a pair).
-pub fn synthesize(stack: &Stack, g: &Geometry, f_hz: f64, var: Var, target: f64, range: (f64, f64)) -> Result<Geometry, String> {
+pub fn synthesize(stack: &Stack, g: &Geometry, f_hz: f64, var: Var, target: f64, range: (f64, f64), unit: crate::design::Unit) -> Result<Geometry, String> {
     let mut g = g.clone();
     let mut z = |x: f64, coarse: f64| -> Result<f64, String> {
         var.set(&mut g, x);
@@ -428,8 +428,8 @@ pub fn synthesize(stack: &Stack, g: &Geometry, f_hz: f64, var: Var, target: f64,
     let (mut flo, mut fhi) = (z(range.0, 1.0)? - target, z(range.1, 1.0)? - target);
     if flo * fhi > 0.0 {
         return Err(format!(
-            "{target} ohm is out of reach: {} from {:.3} to {:.3} mm gives {:.1} to {:.1} ohm. Change the other dimensions, the stackup height or er",
-            var.name(), range.0, range.1, flo + target, fhi + target
+            "{target} ohm is out of reach: {} from {} to {} gives {:.1} to {:.1} ohm. Change the other dimensions, the stackup height or er",
+            var.name(), unit.bare(range.0), unit.len(range.1), flo + target, fhi + target
         ));
     }
     // Illinois false position in log space, then one correction on the fine mesh.

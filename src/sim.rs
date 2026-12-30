@@ -104,7 +104,7 @@ impl Calibration {
         let extra = (0.3 * wave).min(l0).max(0.1 * l0);
         let len = [l0, l0 + extra];
         let (mut parts, mut key) = (vec![], format!("{} {len:?} {set:?}", m.z));
-        let most = |n: f64| format!("too large: port {} is {width:.1} mm wide, and the line that calibrates it would take {n:.0}{LIMIT}{MAX_UNKNOWNS}. Feed wide copper through a narrower trace, with the port at its end", port.id);
+        let most = |n: f64| format!("too large: port {} is {} wide, and the line that calibrates it would take {n:.0}{LIMIT}{MAX_UNKNOWNS}. Feed wide copper through a narrower trace, with the port at its end", port.id, d.unit.len(width));
         let cells = 2.0 * len[1] * width / (set.hmax * set.hmax);
         if cells > 4.0 * MAX_UNKNOWNS as f64 {
             return Err(most(cells));
@@ -231,8 +231,17 @@ pub struct Size {
     /// Vias whose clearance holes are only modelled roughly.
     pub rough: usize,
     pub seconds: f64,
-    /// GB.
+    /// GB that the step ahead takes, and the most that any step takes.
     pub memory: f64,
+    pub peak: f64,
+    /// Another step comes before the last, and takes what is not known yet.
+    pub more: bool,
+}
+
+/// GB for a step of the work, by its largest system: 32 bytes per unknown squared for that, 0.05 for
+/// everything else, and what the GPU keeps.
+fn takes(largest: usize, systems: f64) -> f64 {
+    systems + 0.05 + if crate::gpu::device_for(largest).is_some() { 0.15 } else { 0.0 }
 }
 
 pub struct Sweep {
@@ -275,10 +284,14 @@ impl Crossing {
         Ok(out)
     }
 
-    fn solve(d: &Design, plan: Vec<(Vec<usize>, Vec<usize>, Option<Local>)>, set: &Settings, stop: &dyn Fn() -> bool) -> Result<Vec<Crossing>, String> {
-        static HOLES: Known<String, (Mat<f64>, Mat<f64>)> = Known::new();
+    /// `room` sets aside so many GB in place of what was set aside before. Also returns the most that
+    /// was, or would have been had none of the crossings been known.
+    fn solve(d: &Design, plan: Vec<(Vec<usize>, Vec<usize>, Option<Local>)>, set: &Settings, stop: &dyn Fn() -> bool, room: &dyn Fn(f64) -> Result<(), String>) -> Result<(Vec<Crossing>, f64), String> {
+        type Found = (Mat<f64>, Mat<f64>, f64);
+        static HOLES: Known<String, Found> = Known::new();
         // Also those that the next call must work out again.
-        let mut known: Vec<(String, (Mat<f64>, Mat<f64>))> = vec![];
+        let mut known: Vec<(String, Found)> = vec![];
+        let mut most = 0f64;
         let mut out = vec![];
         for (vias, planes, local) in plan {
             let Some(local) = local else { continue };
@@ -286,11 +299,11 @@ impl Crossing {
                 return Err("cancelled".into());
             }
             let key = format!("{local:?} {set:?}");
-            let (l, c) = match HOLES.get(&key).or_else(|| Some(known.iter().find(|k| k.0 == key)?.1.clone())) {
+            let (l, c, gb) = match HOLES.get(&key).or_else(|| Some(known.iter().find(|k| k.0 == key)?.1.clone())) {
                 Some(x) => x,
                 None => {
                     let at = d.vias[vias[0]].at;
-                    let (x, steady) = local.solve(set).map_err(|e| format!("via at ({}, {}), modelling its way through the planes: {e}", at[0], at[1]))?;
+                    let (x, steady) = local.solve(set, room).map_err(|e| format!("via at {}, modelling its way through the planes: {e}", d.unit.at(at)))?;
                     if steady {
                         HOLES.put(key, x.clone(), 1000);
                     } else {
@@ -299,9 +312,10 @@ impl Crossing {
                     x
                 }
             };
+            most = most.max(gb);
             out.push(Crossing { vias, planes, l, c });
         }
-        Ok(out)
+        Ok((out, most))
     }
 }
 
@@ -354,7 +368,7 @@ impl Local {
                 return Ok(None);
             }
             let net = d.stack.plane_net(plane).unwrap_or("");
-            Err(format!("via at ({}, {}) {} but runs into plane \"{}\", which is net {net}, and to no copper beyond it. If it should connect there, give it \"net\": \"{net}\"; if not, end it before the plane with from or to", v.at[0], v.at[1], v.net.as_ref().map_or("has no net".into(), |n| format!("is on net {n}")), d.stack.name(plane)))
+            Err(format!("via at {} {} but runs into plane \"{}\", which is net {net}, and to no copper beyond it. If it should connect there, give it \"net\": \"{net}\"; if not, end it before the plane with from or to", d.unit.at(v.at), v.net.as_ref().map_or("has no net".into(), |n| format!("is on net {n}")), d.stack.name(plane)))
         };
         let (Some(above), Some(below)) = (side((v.span.0..first).rev().collect(), first)?, side((last + 1..=v.span.1).collect(), last)?) else { return Ok(None) };
         let ends = [above, below];
@@ -384,8 +398,9 @@ impl Local {
         }))
     }
 
-    /// Inductances and capacitances, and whether they would come out the same with more memory.
-    fn solve(&self, set: &Settings) -> Result<((Mat<f64>, Mat<f64>), bool), String> {
+    /// Inductances, capacitances and the GB it took, and whether they would come out the same with
+    /// more memory.
+    fn solve(&self, set: &Settings, room: &dyn Fn(f64) -> Result<(), String>) -> Result<((Mat<f64>, Mat<f64>, f64), bool), String> {
         let m = self.vias.len();
         let hole = self.vias.iter().map(|v| v.2 / 2.0 + v.3).fold(0.0, f64::max);
         let spread = self.vias.last().unwrap().0;
@@ -397,7 +412,7 @@ impl Local {
         let refs = [&self.planes[0], self.planes.last().unwrap()];
         let end = crate::compute::deadline();
         // Total capacitance (ends alike) and inductance (ends opposed) between two layers.
-        let total = |solid: bool, layers: [usize; 2], most: f64, wave: f64| -> Result<(Mat<f64>, Mat<f64>), String> {
+        let total = |solid: bool, layers: [usize; 2], wave: f64, gate: &dyn Fn(&Size) -> Result<(), String>| -> Result<(Mat<f64>, Mat<f64>), String> {
             let _until = crate::compute::until(end);
             let mut stack = self.stack.clone();
             let (mut copper, mut vias, mut ports) = (vec![], vec![], vec![]);
@@ -439,9 +454,7 @@ impl Local {
             }
             let fine = Settings { hmax: set.hmax.min(cell), wave, strip: 0.08, barrel: 8, ..*set };
             let d = Design::parse(&json!({"stackup": stack, "copper": copper, "vias": vias, "ports": ports}))?;
-            let model = Model::build(d, (f, f), Fidelity::Signoff, 1.0, Some(if solid { *set } else { fine }), &|| false, &|s| {
-                if s.memory > most { Err(format!("{LARGE}: this needs {:.1} GB, and {most:.1} GB may be used. Close other programs or wait for other simulations, use a smaller clear, or draw the plane as copper with a hole in it", s.memory)) } else { Ok(()) }
-            })?;
+            let model = Model::build(d, (f, f), Fidelity::Signoff, 1.0, Some(if solid { *set } else { fine }), &|| false, gate)?;
             // The result goes back inside a mesh, ahead of its calibration, so undo ours.
             let k: Vec<f64> = model.cal_of.iter().map(|c| c.map_or(1.0, |c| model.cals[c].solve(f).scale.sqrt())).collect();
             let y = model.admittance(f);
@@ -454,33 +467,40 @@ impl Local {
         };
         // Ports read a little differently over drawn copper; lines without the via show how much.
         let jobs = [[0, 1], [0, 0], [1, 1]].map(|layers| [(false, layers), (true, layers)]).concat();
-        type Halves = Result<(Mat<f64>, Mat<f64>), String>;
-        let failed = |x: &[Halves], why: &str| x.iter().any(|r| r.as_ref().is_err_and(|e| e.contains(why)));
-        let free = || crate::compute::memory().max(crate::compute::ALWAYS);
-        // All models at once, and then those that are too large for that.
-        let all = |wave: f64| {
-            let few = (free() / 6.0).min(0.2);
-            let mut got = beside(&jobs, true, |(solid, layers)| total(*solid, *layers, few, wave));
-            if !failed(&got, LIMIT) {
-                for (x, (solid, layers)) in got.iter_mut().zip(&jobs).filter(|(x, _)| x.as_ref().is_err_and(|e| e.contains(LARGE))) {
-                    *x = total(*solid, *layers, free(), wave);
+        // Their sizes come first, as nothing slow happens until then. Small ones go side by side, as
+        // many as take no more than the largest or 0.5 GB, and the others one by one.
+        let all = |wave: f64| -> Result<(Vec<(Mat<f64>, Mat<f64>)>, f64), String> {
+            let sizes = beside(&jobs, true, |(solid, layers)| {
+                let size = std::cell::Cell::new(None);
+                match total(*solid, *layers, wave, &|s| { size.set(Some(s.memory)); Err(String::new()) }) {
+                    Err(e) => size.get().ok_or(e),
+                    Ok(_) => unreachable!("ends at its size"),
                 }
+            }).into_iter().collect::<Result<Vec<f64>, _>>()?;
+            let gb = sizes.iter().copied().fold(0.0, f64::max).max(sizes.iter().sum::<f64>().min(0.5));
+            room(gb).map_err(|e| if e.contains(LARGE) { format!("{LARGE}: this needs {gb:.1} GB, and {:.1} GB may be used. Close other programs or wait for other simulations, use a smaller clear, or draw the plane as copper with a hole in it", crate::compute::memory().max(crate::compute::ALWAYS)) } else { e })?;
+            let (mut got, mut k) = (vec![], 0);
+            while k < jobs.len() {
+                let mut sum = 0.0;
+                let n = sizes[k..].iter().take_while(|s| { sum += **s; sum <= gb }).count().max(1);
+                got.extend(beside(&jobs[k..k + n], true, |(solid, layers)| total(*solid, *layers, wave, &|_| Ok(()))));
+                k += n;
             }
-            got
+            Ok((got.into_iter().collect::<Result<_, _>>()?, gb))
         };
-        let mut got = all(set.wave);
-        let steady = !failed(&got, LARGE);
         // Cells shrink next to a long wave, as signoff wants it, until there are too many.
         let short = set.wave.min(45.0 * set.hmax.min(cell));
-        if short < set.wave && (!steady || failed(&got, LIMIT)) {
-            got = all(short);
-        }
-        let got = got.into_iter().collect::<Result<Vec<_>, _>>()?;
+        let got = all(set.wave);
+        let steady = !got.as_ref().is_err_and(|e| e.contains(LARGE));
+        let (got, gb) = match got {
+            Err(e) if short < set.wave && (e.contains(LARGE) || e.contains(LIMIT)) => all(short)?,
+            got => got?,
+        };
         let part = |f: fn(&(Mat<f64>, Mat<f64>)) -> &Mat<f64>| {
             let change = |k: usize| f(&got[2 * k]) - f(&got[2 * k + 1]);
             change(0) - (change(1) + change(2)) * faer::Scale(0.5)
         };
-        Ok(((part(|x| &x.0), part(|x| &x.1)), steady))
+        Ok(((part(|x| &x.0), part(|x| &x.1), gb), steady))
     }
 }
 
@@ -512,7 +532,7 @@ impl Model {
             let h: f64 = design.stack.0[p.layer.min(back)..p.layer.max(back)].iter().map(|l| if let crate::stack::Layer::Diel { h, .. } = l { *h } else { 0.0 }).sum();
             let most = 0.1 * C0 * 1e3;
             if h * band.1 > most {
-                return Err(format!("port {} stands {h:.2} mm above its ref, too tall at {:.4} GHz for S-parameters to mean anything. Use a nearer ref, or stay below {:.3} GHz; check \"units\" if the layers should be thinner", p.id, band.1 / 1e9, most / h / 1e9));
+                return Err(format!("port {} stands {} above its ref, too tall at {:.4} GHz for S-parameters to mean anything. Use a nearer ref, or stay below {:.3} GHz; check \"units\" if the layers should be thinner", p.id, design.unit.len(h), band.1 / 1e9, most / h / 1e9));
             }
         }
         // Regions with ports, then any reached from them by a signal via through a plane. A region
@@ -532,7 +552,7 @@ impl Model {
         // Vias are cut into cells no taller than wide, and every two heights take a table.
         let tall: f64 = design.stack.0.iter().map(|l| if let crate::stack::Layer::Diel { h, .. } = l { *h } else { 0.0 }).sum();
         if tall / h > 200.0 {
-            return Err(format!("the stackup is {tall:.0} mm thick, {:.0} of the shortest wavelengths on the board, too much to solve. Check h and units, or lower the top frequency", tall / wave));
+            return Err(format!("the stackup is {} thick, {:.0} of the shortest wavelengths on the board, too much to solve. Check h and units, or lower the top frequency", design.unit.len(tall), tall / wave));
         }
         let mesh = |set: &Settings| -> Result<Vec<(Region, Mesh)>, String> {
         let all = mesh::regions(&design);
@@ -653,10 +673,12 @@ impl Model {
             kept += 2.0 * heights * heights * (1200.0 + 8.0 * far);
         }
         let one = 32e-9 * ((largest as f64).powi(2) + kept);
-        let at_once = if largest < AT_ONCE && band.0 < band.1 && 5.0 * one < crate::compute::memory().max(crate::compute::ALWAYS) { 5 } else { 1 };
-        let memory = one * at_once as f64 + 1.5e-6 * (design.ports.len() * plan.sphere.len()) as f64;
+        let at_once = if largest < AT_ONCE && band.0 < band.1 && takes(largest, 5.0 * one) < crate::compute::memory().max(crate::compute::ALWAYS) { 5 } else { 1 };
+        let memory = takes(largest, one * at_once as f64) + 1.5e-6 * (design.ports.len() * plan.sphere.len()) as f64;
         let turns = (hi[0] - lo[0]).hypot(hi[1] - lo[1]) * er.sqrt() * (band.1 - band.0) / (C0 * 1e3);
-        gate(&Size { unknowns, simple, dropped, rough, memory, seconds: Self::estimate(largest, 2.6e-6 * far * far + 5e-8 * tables) * if band.0 == band.1 { 1.0 } else { 14f64.max(8.0 + 3.0 * turns) } + 1.5 * kinds.len() as f64 })?;
+        let seconds = Self::estimate(largest, 2.6e-6 * far * far + 5e-8 * tables) * if band.0 == band.1 { 1.0 } else { 14f64.max(8.0 + 3.0 * turns) } + 1.5 * kinds.len() as f64;
+        let gate = |memory: f64, peak: f64, seconds: f64, more: bool| gate(&Size { unknowns, simple, dropped, rough, memory, peak, more, seconds });
+        gate(memory, memory, seconds, !kinds.is_empty())?;
         let traces = design.ports.iter().zip(&cal_of).filter_map(|(p, c)| {
             let c: &Calibration = &cals[(*c)?];
             // Neighbours within four heights would change it.
@@ -668,7 +690,10 @@ impl Model {
             });
             alone.then_some((p.id, c.width, c.zc))
         }).collect();
-        let holes = Crossing::solve(&design, crossings, &set, stop)?;
+        let (holes, gb) = Crossing::solve(&design, crossings, &set, stop, &|gb| gate(gb, memory.max(gb), 0.0, false))?;
+        if gb > 0.0 {
+            gate(memory, memory.max(gb), 0.0, false)?;
+        }
         let solvers: Vec<Solver> = regions.into_iter().map(|(r, m)| {
             let mut s = Solver::new(design.clone(), r, m);
             s.spare = spare.clone();
@@ -1517,7 +1542,7 @@ let (z, e) = (100.0 * (1.0 / b.scale - 1.0), 100.0 * ((b.gamma.im / (2.0 * PI * 
             *h = 8.0;
         }
         let e = Model::new(thick, (1e9, 6e9), Fidelity::Design).err().unwrap();
-        assert!(e.contains("port 1 stands 8.00 mm") && e.contains("below 3.747 GHz"), "{e}");
+        assert!(e.contains("port 1 stands 8 mm") && e.contains("below 3.747 GHz"), "{e}");
         assert_eq!(Model::with(line(1.0), (1e9, 6e9), Fidelity::Design, 1.0, &|| true, &|_| Ok(())).err().unwrap(), "cancelled");
         let m = Model::new(line(1.0), (1e9, 6e9), Fidelity::Design).unwrap();
         assert!(m.sweep((1e9, 6e9), &|| true).is_none());
@@ -1553,7 +1578,7 @@ let (z, e) = (100.0 * (1.0 / b.scale - 1.0), 100.0 * ((b.gamma.im / (2.0 * PI * 
             "copper":[{"layer":"top","path":[[0,0],[20,0]],"width":1.5},{"layer":"gnd","rect":[-5,-5,25,5]},{"layer":"bot","rect":[-5,-5,12,12]}],
             "vias":[{"at":[-3,0],"drill":0.3}],"ports":[{"id":1,"at":[0,0],"layer":"top","ref":"gnd"}]}), (9e9, 10e9));
         assert!(deep(10.0).1.0 < 20.0 && deep(60.0).1.0 > 100.0, "{:?} {:?}", deep(10.0), deep(60.0));
-        assert!(deep(5000.0).0.starts_with("the stackup is 5001 mm thick"), "{:?}", deep(5000.0));
+        assert!(deep(5000.0).0.starts_with("the stackup is 5000.8"), "{:?}", deep(5000.0));
     }
 
     /// 5 and 20 um of solder mask slow this line down by 1.1 and 3.1% in the 2D solver. The first few um

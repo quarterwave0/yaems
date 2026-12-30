@@ -79,13 +79,14 @@ fn closest(p: P2, a: P2, b: P2) -> (f64, P2) {
     ((q[0] - p[0]).hypot(q[1] - p[1]), q)
 }
 
-/// Coordinates to a micrometre.
-pub fn xy(p: P2) -> String {
-    let r = |v: f64| (v * 1e3).round() / 1e3 + 0.0;
-    format!("({}, {})", r(p[0]), r(p[1]))
+/// What cannot be as drawn, and what is probably not meant.
+pub fn look(d: &Design) -> (Vec<String>, Vec<String>) {
+    let mut wrong = vec![];
+    let out = warnings(d, &mut wrong);
+    (wrong, out)
 }
 
-pub fn warnings(d: &Design) -> Vec<String> {
+fn warnings(d: &Design, wrong: &mut Vec<String>) -> Vec<String> {
     let mut out = vec![];
     let mut nets: Vec<&str> = d.shapes.iter().filter_map(|s| s.net.as_deref()).chain(d.vias.iter().filter_map(|v| v.net.as_deref())).chain((0..d.stack.0.len()).filter_map(|l| d.stack.plane_net(l))).collect();
     nets.sort_unstable();
@@ -136,6 +137,19 @@ pub fn warnings(d: &Design) -> Vec<String> {
     }
     let at = |layer: usize, p: P2| edges.iter().filter(|e| loops[e.piece].layer == layer).min_by(|x, y| closest(p, x.a, x.b).0.total_cmp(&closest(p, y.a, y.b).0)).map(|e| (e.piece, e.net));
 
+    for (what, layer, p) in d.ports.iter().map(|p| (format!("port {}", p.id), p.layer, p.at)).chain(d.parts.iter().flat_map(|p| [(format!("{} from", p.name), p.layer, p.from), (format!("{} to", p.name), p.layer, p.to)])) {
+        if let Some(m) = corner(&loops, layer, p) {
+            wrong.push(format!("{what} at {} is on a corner of the copper; put it in the middle of the edge it connects to, such as {}", d.unit.at(p), d.unit.at(m)));
+        }
+    }
+    for p in d.ports.iter() {
+        let Return::Layer(back) = p.back else { continue };
+        let h: f64 = d.stack.0[p.layer.min(back)..p.layer.max(back)].iter().map(|l| if let Layer::Diel { h, .. } = l { *h } else { 0.0 }).sum();
+        if let Some(long) = side(&loops, p.layer, p.at).filter(|l| *l > 3.0 * h.max(0.25)) {
+            out.push(format!("port {} takes all of the edge that it is in the middle of, {} long. To feed only the place where it sits, draw a short stub there and put the port at its end", p.id, d.unit.len(long)));
+        }
+    }
+
     // Join pieces and planes by vias, and then also by parts.
     let plane = |l: usize| loops.len() + l;
     let mut wired = Groups((0..loops.len() + d.stack.0.len()).collect());
@@ -157,17 +171,37 @@ pub fn warnings(d: &Design) -> Vec<String> {
     let mut ends: Vec<End> = vec![];
     for p in &d.parts {
         if let (Some(a), Some(b)) = (at(p.layer, p.from), at(p.layer, p.to)) {
+            // What lies between the ends, off the middle line on both sides, as they may sit on one edge.
+            let (e, len) = ([p.to[0] - p.from[0], p.to[1] - p.from[1]], (p.to[0] - p.from[0]).hypot(p.to[1] - p.from[1]).max(1e-9));
+            let steps = (len / 0.02).ceil().clamp(2.0, 2000.0);
+            let mut bare = false;
+            for k in 1..steps as usize {
+                let t = k as f64 / steps;
+                let q = [p.from[0] + t * e[0], p.from[1] + t * e[1]];
+                let beside = [1.0, -1.0].map(|s| piece(p.layer, [q[0] - s * 0.005 * e[1] / len, q[1] + s * 0.005 * e[0] / len]));
+                bare |= beside == [None, None];
+                if let [Some(i), Some(j)] = beside && i == j && i != a.0 && i != b.0 {
+                    let net = at(p.layer, q).and_then(|x| x.1).map_or(String::new(), |n| format!(" of net {n}"));
+                    wrong.push(format!("{} runs across other copper{net} at {} on {}, and a part cannot bridge copper. End that copper on both sides of it, or lead it around", p.name, d.unit.at(q), d.stack.name(p.layer)));
+                    break;
+                }
+            }
+            if a.0 == b.0 && !bare {
+                out.push(format!("{} is shorted by the copper it sits on, with no gap between its ends at {} and {}", p.name, d.unit.at(p.from), d.unit.at(p.to)));
+            }
             all.join(a.0, b.0);
             ends.push(End { what: format!("{} from", p.name), at: p.from, piece: a.0, net: a.1, part: true });
             ends.push(End { what: format!("{} to", p.name), at: p.to, piece: b.0, net: b.1, part: true });
         }
     }
     let mut ports: Vec<(u32, usize)> = vec![];
+    let mut named: Vec<(u32, usize, Option<&str>)> = vec![];
     // Gaps that ports bridge.
     let mut fed: Vec<(usize, usize)> = vec![];
     for p in &d.ports {
         let Some(a) = at(p.layer, p.at) else { continue };
         ports.push((p.id, a.0));
+        named.push((p.id, a.0, a.1));
         if let Return::Point(t) = p.back
             && let Some(b) = at(p.layer, t)
         {
@@ -187,7 +221,19 @@ pub fn warnings(d: &Design) -> Vec<String> {
         out
     };
 
+    let before = out.len();
     gaps(d, &loops, &edges, &all, sum(&all), &fed, &mut out);
+    // One net, but nothing that makes it one.
+    if out.len() == before {
+        for (k, a) in named.iter().enumerate() {
+            if let Some(b) = named[..k].iter().find(|b| a.2.is_some() && a.2 == b.2)
+                && all.of(a.1) != all.of(b.1)
+                && apart(&edges, &loops, &all, a.2, [all.of(a.1), all.of(b.1)])
+            {
+                out.push(format!("ports {} and {} are both on net {}, but no copper, via or part joins them; add what is missing, or give them nets of their own if they are meant to be apart", b.0, a.0, a.2.unwrap()));
+            }
+        }
+    }
 
     let groups = sum(&wired);
     let mut used = vec![false; loops.len()];
@@ -204,9 +250,9 @@ pub fn warnings(d: &Design) -> Vec<String> {
         }
         let missed = edges.iter().filter(|e| !e.pour && e.shape.is_some() && (v.net.is_none() || e.net == v.net.as_deref()) && Some(wired.of(e.piece)) != home && (v.span.0..=v.span.1).contains(&loops[e.piece].layer))
             .map(|e| (closest(v.at, e.a, e.b).0 - v.pad / 2.0, e)).min_by(|a, b| a.0.total_cmp(&b.0)).filter(|m| m.0 < MISS);
-        let what = format!("via at {}{}", xy(v.at), v.net.as_ref().map_or(String::new(), |n| format!(" ({n})")));
+        let what = format!("via at {}{}", d.unit.at(v.at), v.net.as_ref().map_or(String::new(), |n| format!(" ({n})")));
         lost.push(if let Some((gap, e)) = missed {
-            format!("{what} misses the {}copper on {} by {:.3} mm; move it onto that copper", e.net.map_or(String::new(), |n| format!("{n} ")), d.stack.name(loops[e.piece].layer), gap.max(0.0))
+            format!("{what} misses the {}copper on {} by {}; move it onto that copper", e.net.map_or(String::new(), |n| format!("{n} ")), d.stack.name(loops[e.piece].layer), d.unit.len(gap.max(0.0)))
         } else if let Some(p) = on.first() {
             format!("{what} joins the copper on {} to nothing else; continue its net on another layer, or remove it", d.stack.name(loops[*p].layer))
         } else {
@@ -245,11 +291,53 @@ pub fn warnings(d: &Design) -> Vec<String> {
             made.sort_unstable();
             made.dedup();
             if made.len() < 2 && (hi[0] - lo[0]).max(hi[1] - lo[1]) < PAD {
-                out.push(format!("{} at {} lands on copper that leads nowhere else; add the missing trace, or a via to ground", e.what, xy(e.at)));
+                out.push(format!("{} at {} lands on copper that leads nowhere else; add the missing trace, or a via to ground", e.what, d.unit.at(e.at)));
             }
         }
     }
     out
+}
+
+/// Whether two groups of copper on one net are too far apart to be coupled on purpose, with nothing
+/// else of that net that could couple them.
+fn apart(edges: &[Edge], loops: &[Loop], all: &Groups, net: Option<&str>, groups: [usize; 2]) -> bool {
+    let of = |g: usize| edges.iter().filter(move |e| all.of(e.piece) == g);
+    edges.iter().all(|e| e.pour || e.net != net || groups.contains(&all.of(e.piece)))
+        && of(groups[0]).all(|a| of(groups[1]).filter(|b| loops[a.piece].layer == loops[b.piece].layer).all(|b| {
+            [(a.a, b), (a.b, b), (b.a, a), (b.b, a)].into_iter().all(|(p, e)| closest(p, e.a, e.b).0 > 0.5)
+        }))
+}
+
+/// The edges that meet at a point which is a corner, as their other ends.
+fn meeting(loops: &[Loop], layer: usize, p: P2) -> Option<[P2; 2]> {
+    loops.iter().filter(|l| l.layer == layer).find_map(|l| {
+        let n = l.pts.len();
+        let i = (0..n).find(|i| (l.pts[*i][0] - p[0]).hypot(l.pts[*i][1] - p[1]) < 1e-3)?;
+        let (a, b) = (l.pts[(i + n - 1) % n], l.pts[(i + 1) % n]);
+        let (u, v) = ([p[0] - a[0], p[1] - a[1]], [b[0] - p[0], b[1] - p[1]]);
+        // Curves have many small turns.
+        ((u[0] * v[0] + u[1] * v[1]) < 0.85 * u[0].hypot(u[1]) * v[0].hypot(v[1])).then_some([a, b])
+    })
+}
+
+/// The middle of the shorter edge at a corner, if the point is on one.
+fn corner(loops: &[Loop], layer: usize, p: P2) -> Option<P2> {
+    let far = |q: &P2| (q[0] - p[0]).hypot(q[1] - p[1]);
+    let q = meeting(loops, layer, p)?.into_iter().min_by(|a, b| far(a).total_cmp(&far(b)))?;
+    Some([0.5 * (p[0] + q[0]), 0.5 * (p[1] + q[1])])
+}
+
+/// The length of the edge around a point in its middle, if both edges next to it are shorter: the side
+/// of a trace, and not its end.
+fn side(loops: &[Loop], layer: usize, p: P2) -> Option<f64> {
+    loops.iter().filter(|l| l.layer == layer).find_map(|l| {
+        let n = l.pts.len();
+        let len = |i: usize| { let (a, b) = (l.pts[i % n], l.pts[(i + 1) % n]); (b[0] - a[0]).hypot(b[1] - a[1]) };
+        let i = (0..n).find(|i| closest(p, l.pts[*i], l.pts[(i + 1) % n]).0 < 0.01)?;
+        let (a, b) = (l.pts[i], l.pts[(i + 1) % n]);
+        let off = (0.5 * (a[0] + b[0]) - p[0]).hypot(0.5 * (a[1] + b[1]) - p[1]);
+        (off < 0.02 * len(i) + 0.02 && len(i) > len(i + n - 1) && len(i) > len(i + 1)).then(|| len(i))
+    })
 }
 
 /// Small gaps in copper that ports or parts use.
@@ -284,7 +372,7 @@ fn gaps(d: &Design, loops: &[Loop], edges: &[Edge], g: &Groups, mut groups: Vec<
     found.sort_by(|a, b| a.1.0.total_cmp(&b.1.0));
     let tell = |k: usize| {
         let (gap, p, l) = found[k].1;
-        if gap < 1e-3 { format!("copper that only meets at a point at {} on {}", xy(p), d.stack.name(l)) } else { format!("gap of {gap:.3} mm at {} on {}", xy(p), d.stack.name(l)) }
+        if gap < 1e-3 { format!("copper that only meets at a point at {} on {}", d.unit.at(p), d.stack.name(l)) } else { format!("gap of {} at {} on {}", d.unit.len(gap), d.unit.at(p), d.stack.name(l)) }
     };
     let mut near = Groups((0..groups.len()).collect());
     let mut told = vec![];
@@ -327,9 +415,9 @@ mod tests {
         let line = |x0: f64, x1: f64| json!({"layer":"top","net":"RF","path":[[x0,0],[x1,0]],"width":1.5});
         let has = |w: String, want: &str| assert!(if want.is_empty() { w.is_empty() } else { w.contains(want) }, "{want}: {w}");
         let (no, whole) = (|| json!([]), line(0.0, 20.0));
-        has(check(json!([line(0.0, 9.98), line(10.0, 20.0)]), no(), no()), "ports 1 and 2 are not joined: gap of 0.020 mm at (9.99, ");
+        has(check(json!([line(0.0, 9.98), line(10.0, 20.0)]), no(), no()), "ports 1 and 2 are not joined: gap of 0.02 mm at (9.99, ");
         // Through a piece between them, both gaps count.
-        has(check(json!([line(0.0, 4.98), line(5.0, 9.97), line(10.0, 20.0)]), no(), no()), "gap of 0.020 mm at (4.99, -0.75) on top, gap of 0.030 mm at (9.985, -0.75) on top");
+        has(check(json!([line(0.0, 4.98), line(5.0, 9.97), line(10.0, 20.0)]), no(), no()), "gap of 0.02 mm at (4.99, -0.75) on top, gap of 0.03 mm at (9.985, -0.75) on top");
         // Coupled on purpose, bridged by a part, or whole.
         has(check(json!([line(0.0, 9.9), line(10.0, 20.0)]), no(), no()), "");
         has(check(json!([line(0.0, 9.95), line(10.0, 20.0)]), no(), json!([{"layer":"top","from":[9.95,0],"to":[10,0],"r":0}])), "");
@@ -343,7 +431,7 @@ mod tests {
         let via = |y: f64, net: &str| json!([{"at":[10,y],"drill":0.3,"pad":0.6,"net":net}]);
         let more = |x: Value| json!([whole, x]);
         has(check(json!([whole]), via(5.0, "RF"), no()), "via at (10, 5) (RF) touches no copper");
-        has(check(json!([whole]), via(1.1, "RF"), no()), "misses the RF copper on top by 0.050 mm");
+        has(check(json!([whole]), via(1.1, "RF"), no()), "misses the RF copper on top by 0.05 mm");
         let pour = json!({"layer":"top","net":"GND","pour":true,"rect":[-5,-10,25,10]});
         has(check(more(pour.clone()), no(), no()), "the GND pour on top is not joined to plane \"gnd\"");
         has(check(more(pour.clone()), via(5.0, "GND"), no()), "");
@@ -353,6 +441,38 @@ mod tests {
         has(check(more(pad("X")), no(), shunt.clone()), "C1 to at (10, 1.5) lands on copper that leads nowhere else");
         has(check(more(pad("GND")), no(), shunt.clone()), "C1 to lands on GND copper that is not joined to plane \"gnd\"");
         has(check(more(pad("GND")), via(2.2, "GND"), shunt), "");
+    }
+
+    /// Layouts that are no fault of the mesh, or do nothing, or are not what they seem.
+    #[test]
+    fn what_cannot_be_meant_is_said() {
+        let look = |copper: Value, ports: Value, parts: Value| {
+            let v = json!({"stackup": [{"copper":"top"},{"er":4.3,"h":0.8},{"copper":"gnd","plane":true},{"er":4.3,"h":0.8},{"copper":"bot"}], "copper": copper, "parts": parts, "ports": ports});
+            let (e, w) = Design::parse(&v).unwrap().problems();
+            format!("{} | {}", e.join("; "), w.join("; "))
+        };
+        let line = |l: &str, x0: f64, x1: f64, net: &str| json!({"layer":l,"net":net,"path":[[x0,0],[x1,0]],"width":1.5});
+        let port = |id: u32, l: &str, x: f64, y: f64| json!({"id":id,"at":[x,y],"layer":l,"ref":"gnd"});
+        let ends = json!([port(1, "top", 0.0, 0.0), port(2, "top", 20.0, 0.0)]);
+        let part = |a: [f64; 2], b: [f64; 2]| json!([{"name":"R1","layer":"top","from":a,"to":b,"r":0}]);
+        // A jumper over a trace, and over nothing.
+        let halves = [line("top", 0.0, 9.0, "A"), line("top", 11.0, 20.0, "B")];
+        let over = json!([halves[0], halves[1], {"layer":"top","net":"M","path":[[10,-5],[10,5]],"width":0.3}]);
+        assert!(look(over, ends.clone(), part([9.0, 0.0], [11.0, 0.0])).starts_with("R1 runs across other copper of net M at (9.8"));
+        assert_eq!(look(json!(halves), ends.clone(), part([9.0, 0.0], [11.0, 0.0])), " | ");
+        // A part along the side of one trace, and across a slot in it.
+        let whole = line("top", 0.0, 20.0, "A");
+        assert!(look(json!([whole]), ends.clone(), part([10.0, 0.75], [12.0, 0.75])).starts_with(" | R1 is shorted by the copper"));
+        let slot = json!([whole, {"layer":"top","cut":true,"rect":[10,-0.2,11,2]}]);
+        assert_eq!(look(slot, ends.clone(), part([10.0, 0.5], [11.0, 0.5])), " | ");
+        // One net in two pieces, on two layers or far apart.
+        for (l, x) in [("bot", 10.0), ("top", 11.0)] {
+            let t = look(json!([line("top", 0.0, 10.0, "A"), line(l, x, 20.0, "A")]), json!([port(1, "top", 0.0, 0.0), port(2, l, 20.0, 0.0)]), json!([]));
+            assert!(t.starts_with(" | ports 1 and 2 are both on net A, but"), "{t}");
+        }
+        // Ports on a corner and on a side.
+        assert!(look(json!([whole]), json!([port(1, "top", 0.0, 0.0), port(2, "top", 20.0, 0.75)]), json!([])).starts_with("port 2 at (20, 0.75) is on a corner of the copper; put it in the middle of the edge it connects to, such as (20, 0)"));
+        assert!(look(json!([whole]), json!([port(1, "top", 0.0, 0.0), port(2, "top", 10.0, 0.75)]), json!([])).starts_with(" | port 2 takes all of the edge that it is in the middle of, 20 mm long"));
     }
 
     /// Working boards, all without a word.
