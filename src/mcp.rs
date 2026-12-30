@@ -163,7 +163,7 @@ pub fn serve() {
                         let stop = || active.jobs.lock().unwrap().get(&id.to_string()) == Some(&true);
                         let r = dispatch(&method, &params, twice.as_deref(), initialized, &stop);
                         let mut jobs = active.jobs.lock().unwrap();
-                        if jobs.remove(&id.to_string()) != Some(true) {
+                        if jobs.remove(&id.to_string()) == Some(false) {
                             reply(id, r);
                         }
                         active.done.notify_all();
@@ -192,7 +192,10 @@ pub fn serve() {
             }
         }
     }
-    // Input closed: let short work finish, abandon the rest.
+    // Input closed: let short work finish, abandon the rest. Whoever still listens hears of it.
     let jobs = active.jobs.lock().unwrap();
-    let _ = active.done.wait_timeout_while(jobs, Duration::from_secs(2), |j| !j.is_empty());
+    let (mut jobs, _) = active.done.wait_timeout_while(jobs, Duration::from_secs(2), |j| !j.is_empty()).unwrap();
+    for (id, _) in jobs.drain().filter(|j| !j.1) {
+        reply(serde_json::from_str(&id).unwrap_or(Value::Null), Err(err(-32000, "stopped before it was done, as the input was closed; keep that open until the answer is there")));
+    }
 }

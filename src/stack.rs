@@ -44,7 +44,7 @@ impl Stack {
         let items = v.as_array().ok_or("stackup must be an array of layers, top to bottom")?;
         let mut out: Vec<Layer> = vec![];
         for (i, item) in items.iter().enumerate() {
-            let r: Raw = crate::args::read(item).map_err(|e| format!("stackup[{i}]: {e}"))?;
+            let r: Raw = crate::args::read(item).map_err(|e| format!("stackup[{i}]: {e}{}", if e.contains("got string") && e.contains("a number") { "; expressions over params are for coordinates and sizes outside the stackup" } else { "" }))?;
             out.push(match (r.copper, r.er) {
                 (Some(name), None) => {
                     if r.h.is_some() || r.tand.is_some() || r.mask {

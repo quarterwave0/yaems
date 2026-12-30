@@ -236,6 +236,10 @@ pub struct Size {
     pub peak: f64,
     /// Another step comes before the last, and takes what is not known yet.
     pub more: bool,
+    /// Lowest frequency this can be solved at, Hz.
+    pub floor: f64,
+    /// Error of S from ports that radiate, at the top of the band.
+    pub port: f64,
 }
 
 /// GB for a step of the work, by its largest system: 32 bytes per unknown squared for that, 0.05 for
@@ -677,7 +681,8 @@ impl Model {
         let memory = takes(largest, one * at_once as f64) + 1.5e-6 * (design.ports.len() * plan.sphere.len()) as f64;
         let turns = (hi[0] - lo[0]).hypot(hi[1] - lo[1]) * er.sqrt() * (band.1 - band.0) / (C0 * 1e3);
         let seconds = Self::estimate(largest, 2.6e-6 * far * far + 5e-8 * tables) * if band.0 == band.1 { 1.0 } else { 14f64.max(8.0 + 3.0 * turns) } + 1.5 * kinds.len() as f64;
-        let gate = |memory: f64, peak: f64, seconds: f64, more: bool| gate(&Size { unknowns, simple, dropped, rough, memory, peak, more, seconds });
+        let port = port_error(&cals, band.1);
+        let gate = |memory: f64, peak: f64, seconds: f64, more: bool| gate(&Size { unknowns, simple, dropped, rough, memory, peak, more, seconds, floor, port });
         gate(memory, memory, seconds, !kinds.is_empty())?;
         let traces = design.ports.iter().zip(&cal_of).filter_map(|(p, c)| {
             let c: &Calibration = &cals[(*c)?];
@@ -795,7 +800,7 @@ impl Model {
     /// Error in S at `f` from ports radiating at each other, which calibration cannot tell from the
     /// design. Lossless lines of six lengths on two layers gain or lose up to this much.
     pub fn port_error(&self, f: f64) -> f64 {
-        self.cals.iter().map(|c| 25.0 * (c.h * f / (C0 * 1e3)).powi(2)).fold(0.0, f64::max)
+        port_error(&self.cals, f)
     }
 
     /// Admittance at the ports with their own parasitics removed.
@@ -849,6 +854,17 @@ impl Model {
         self.sweep_until(band, stop, None).ok()
     }
 
+    /// Where a coil and a capacitor on the board resonate, wherever they are: so sharply that a wide
+    /// sweep may pass by.
+    fn tuned(&self, band: (f64, f64)) -> Vec<f64> {
+        let of = |pick: fn(&crate::design::Element) -> Option<f64>| self.design.parts.iter().filter_map(move |p| pick(&p.element)).collect::<Vec<f64>>();
+        let (l, c) = (of(|e| if let crate::design::Element::L { h, .. } = e { Some(*h) } else { None }), of(|e| if let crate::design::Element::C { f, .. } = e { Some(*f) } else { None }));
+        let mut out: Vec<f64> = l.iter().flat_map(|l| c.iter().map(move |c| 0.5 / PI / (l * c).sqrt())).filter(|f| *f > band.0 && *f < band.1).collect();
+        out.sort_by(f64::total_cmp);
+        out.dedup_by(|b, a| *b < 1.03 * *a);
+        out
+    }
+
     /// Solve at a few frequencies, fit, and add points where successive fits disagree. Past the
     /// deadline it settles for what it has.
     pub fn sweep_until(&self, band: (f64, f64), stop: &dyn Fn() -> bool, deadline: Option<std::time::Instant>) -> Result<Sweep, String> {
@@ -884,7 +900,9 @@ impl Model {
             let fit = Rational::fit(&fs, &ys);
             return Ok(Sweep { far: Far::new(&fit, &fs, far, self.plan.sphere), fit: fit.first(n * n), samples: fs, err: 0.0 });
         }
-        let grid: Vec<f64> = (0..=400).map(|i| f0 + (f1 - f0) * i as f64 / 400.0).collect();
+        let mut grid: Vec<f64> = (0..=400).map(|i| f0 + (f1 - f0) * i as f64 / 400.0).collect();
+        let mut tuned = self.tuned(band);
+        let plain = tuned.is_empty();
         // Compare fits with and without the newest point.
         let mut last = Rational::fit(&fs[..4], &ys[..4]);
         let mut fit = Rational::fit(&fs, &ys);
@@ -896,9 +914,15 @@ impl Model {
                 most(&a[..n * n], &b[..n * n]).max(PROBE * most(&a[n * n..], &b[n * n..]))
             };
             let room = (f1 - f0) / 400.0;
-            let (f, err) = grid.iter().filter(|f| fs.iter().all(|s| (*s - **f).abs() > room)).map(|f| (*f, gap(*f))).fold((f0, 0.0), |b, x| if x.1 > b.1 { x } else { b });
+            let (mut f, err) = grid.iter().filter(|f| fs.iter().all(|s| (*s - **f).abs() > if plain { room } else { room.min(0.004 * **f) })).map(|f| (*f, gap(*f))).fold((f0, 0.0), |b, x| if x.1 > b.1 { x } else { b });
             calm = if err < self.tol { calm + 1 } else { 0 };
-            if calm >= 2 || fs.len() >= 120 || deadline.is_some_and(|t| std::time::Instant::now() > t) || err == 0.0 {
+            // Once all else is settled, look where a resonance would be sharp.
+            let look = calm >= 2 && err > 0.0 && fs.len() < 120;
+            tuned.retain(|t| !look || fs.iter().all(|s| (s / t - 1.0).abs() > 0.02));
+            if let Some(t) = tuned.first().filter(|_| look && deadline.is_none_or(|t| std::time::Instant::now() < t)) {
+                f = *t;
+                grid.extend([-0.08, -0.04, -0.02, -0.01, -0.005, 0.005, 0.01, 0.02, 0.04, 0.08].map(|k| t * (1.0 + k)).into_iter().filter(|f| *f > f0 && *f < f1));
+            } else if calm >= 2 || fs.len() >= 120 || deadline.is_some_and(|t| std::time::Instant::now() > t) || err == 0.0 {
                 return Ok(Sweep { far: Far::new(&fit, &fs, far, self.plan.sphere), fit: fit.first(n * n), samples: fs, err });
             }
             if stop() {
@@ -911,6 +935,10 @@ impl Model {
             last = std::mem::replace(&mut fit, Rational::fit(&fs, &ys));
         }
     }
+}
+
+fn port_error(cals: &[Calibration], f: f64) -> f64 {
+    cals.iter().map(|c| 25.0 * (c.h * f / (C0 * 1e3)).powi(2)).fold(0.0, f64::max)
 }
 
 /// Far fields of every port, carried between frequencies by the poles of the S-parameters.

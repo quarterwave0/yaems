@@ -3,9 +3,10 @@
 //! not a yield. The usual mesh only tells what hurts which goal; verdicts come from signoff.
 use super::{Loaded, Run, SimArgs, each, num, run};
 use crate::design::{self, Design};
-use crate::results::{self, Goal, Results, Trace};
+use crate::results::Results;
+use crate::verdict::Worst;
 use crate::sim::Fidelity;
-use crate::{args, store};
+use crate::args;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::fmt::Write;
@@ -23,19 +24,6 @@ pub struct Fab {
 const WIDTH: f64 = 0.025;
 /// Laminates up to this loss are made for RF, and to closer limits.
 const RF: f64 = 0.005;
-
-/// How far one mesh may be off, by fidelity: a shift in frequency, which is what results claim for
-/// it, and an error in the size of S, flat and as a share of S. The size at `design`, 0.002 and 0.02,
-/// was fitted to hairpin, stub_notch, branchline, patch and layer_hop against signoff, where the shift
-/// alone missed 9 of 19 goal values. Then it covered all 98 values on lpf_stubs, lpf_stepped, ring_fr4
-/// and gnss_cp, which it had not seen. It failed on bpf_via_1g5, where signoff does not converge
-/// either. `sketch` takes twice that and signoff a quarter, neither of them fitted.
-const SKETCH: [f64; 3] = [0.008, 0.004, 0.04];
-const DESIGN: [f64; 3] = [0.004, 0.002, 0.02];
-const SIGNOFF: [f64; 3] = [0.001, 0.0005, 0.005];
-/// At signoff the last step to a finer mesh, by 1.4, has some 1 / (1.4 - 1) times itself to go, as in
-/// `results::Check::error`.
-const TO_GO: f64 = 2.5;
 
 /// Which way each of width, er and thickness is off: -1, 0 or 1.
 type Off = [i8; 3];
@@ -135,97 +123,6 @@ impl Ranges {
         }
         Ok(out)
     }
-}
-
-/// The worst value of a goal in one version, and how far the mesh may be off there.
-#[derive(Clone, Copy, Debug)]
-struct Worst {
-    /// To spare; negative is a miss.
-    margin: f64,
-    value: f64,
-    error: f64,
-    /// Solved on two meshes at signoff.
-    firm: bool,
-    /// And these agree on what the goal is about, within its band.
-    settled: bool,
-}
-
-impl Worst {
-    /// A shift in frequency and an error in size, as found by comparing meshes on ten boards; at
-    /// signoff also what the last finer mesh changed, by the rule that signoff uses for S.
-    fn new(r: &Results, g: &Goal, pairs: &[[u32; 2]]) -> Result<Self, String> {
-        let (a, b) = r.clip(g.from_ghz, g.to_ghz)?;
-        let at = |r: &Results, by: f64| {
-            let f = |f: f64| Some((f * (1.0 + by)).clamp(r.band.0, r.band.1) / 1e9);
-            r.margin(&Goal { from_ghz: f(a), to_ghz: f(b), ..g.clone() }, pairs)
-        };
-        let (margin, value, _) = at(r, 0.0)?;
-        let [shift, flat, share] = match r.fidelity.as_str() {
-            "sketch" => SKETCH,
-            "design" => DESIGN,
-            _ => SIGNOFF,
-        };
-        let far = matches!(r.trace(&g.s, pairs)?, Trace::Far(..));
-        let size = 10f64.powf(value / 20.0);
-        let off = |x: f64| if x.is_finite() { (x - margin).abs() } else { 0.0 };
-        let mut error: f64 = 0.0;
-        for by in [-1.0, -0.5, 0.5, 1.0] {
-            error = error.max(off(at(r, by * shift)?.0));
-        }
-        error += if far { 250.0 * shift * if g.min_pct.is_some() { 1.0 } else { 0.2 } } else { 20.0 * (1.0 + flat / size + share).log10() };
-        let before = r.check.as_ref().and_then(|c| store::get(&c.before).ok()).and_then(|v| results::from_value(v).ok());
-        if let Some(old) = &before {
-            error = error.max(TO_GO * off(at(old, 0.0)?.0));
-        }
-        // What signoff calls converged, all of S over the whole sweep, is so for every goal on S.
-        let settled = !far && r.check.as_ref().is_some_and(results::Check::settled) || before.as_ref().is_some_and(|old| agree(old, r, g, pairs, (a, b)));
-        Ok(Self { margin, value, error, firm: before.is_some(), settled })
-    }
-
-    fn word(&self) -> &'static str {
-        if !self.firm {
-            "no verdict"
-        } else if !self.settled {
-            "not converged, no verdict"
-        } else if self.margin.abs() <= self.error {
-            "TOO CLOSE TO CALL"
-        } else if self.margin > 0.0 {
-            "holds"
-        } else {
-            "MISSES"
-        }
-    }
-
-    /// Signoff gave a verdict, whichever.
-    fn known(&self) -> bool {
-        self.firm && self.settled
-    }
-
-    fn holds(&self) -> bool {
-        self.word() == "holds"
-    }
-
-    fn text(&self) -> String {
-        // A range would claim more than is known.
-        if self.firm && !self.settled { format!("about {:.1}", self.value) } else { format!("{:.2} +-{:.2}", self.value, self.error.max(0.01)) }
-    }
-}
-
-/// Whether the last two meshes agree on the size of what a goal limits, all over its band. That is what
-/// signoff asks of S as a whole, phase included, over the whole sweep: within 0.01, apart from a shift
-/// of up to 0.1% in frequency. Efficiency may move by 2%, gain by 0.2 dB.
-fn agree(old: &Results, new: &Results, g: &Goal, pairs: &[[u32; 2]], band: (f64, f64)) -> bool {
-    let Ok(t) = new.trace(&g.s, pairs) else { return false };
-    if let Trace::Far(..) = t {
-        let at = |r: &Results| r.margin(g, pairs).map(|m| m.1);
-        return at(old).is_ok_and(|x| at(new).is_ok_and(|y| x == y || (x - y).abs() <= if g.min_pct.is_some() { 2.0 } else { 0.2 }));
-    }
-    let size = |r: &Results, f: f64| r.value(&r.matrix(f), t, pairs).norm();
-    let fs: Vec<f64> = (0..=60).map(|i| band.0 + (band.1 - band.0) * f64::from(i) / 60.0).collect();
-    let want: Vec<f64> = fs.iter().map(|f| size(new, *f)).collect();
-    // What a shift moves out of the sweep has nothing to compare with. The last value there would not do.
-    let within = |f: f64| f >= old.band.0 * (1.0 - 1e-9) && f <= old.band.1 * (1.0 + 1e-9);
-    (-4..=4).map(|k| 1.0 + 0.00025 * f64::from(k)).any(|k| fs.iter().zip(&want).filter(|x| within(x.0 * k)).all(|(f, w)| (size(old, f * k) - w).abs() <= 0.01))
 }
 
 /// A solved version: how it is off, its result handle, and each goal.
@@ -497,6 +394,9 @@ pub fn check(l: &Loaded, v: &Value, drawn: &Results, f: &Fab, a: &SimArgs, left:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::results::{self, Goal};
+    use crate::store;
+    use crate::verdict::agree;
     use crate::tools::call;
 
     fn board(name: &str) -> Value {
@@ -651,7 +551,7 @@ mod tests {
 
     #[test]
     fn combinations_go_by_goal() {
-        let w = |margin: f64| Worst { margin, value: 0.0, error: 0.5, firm: false, settled: true };
+        let w = |margin: f64| Worst { margin, value: 0.0, error: 0.5, firm: false, last: false, settled: true };
         // All that varies at once, each at either end; what could not be solved alone stays out.
         let six = [[-1, 0, 0], [1, 0, 0], [0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1]];
         let all = mixes(&six);

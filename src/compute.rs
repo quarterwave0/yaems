@@ -68,6 +68,12 @@ pub fn memory() -> f64 {
     free().map_or(most, |f| most.min(0.7 * f))
 }
 
+/// Whether YAEMS_MEMORY is what limits that, and not what is free.
+pub fn capped() -> bool {
+    let most = setting("YAEMS_MEMORY").and_then(|n| n.parse().ok()).filter(|n| *n > 0.0);
+    most.is_some_and(|m: f64| free().is_none_or(|f| m <= 0.7 * f))
+}
+
 /// GB that anything may take however little memory is free.
 pub const ALWAYS: f64 = 0.5;
 

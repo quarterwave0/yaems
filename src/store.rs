@@ -47,7 +47,7 @@ fn prune(most: u64) {
     let Some(list) = dir().and_then(|d| std::fs::read_dir(d).ok()) else { return };
     let list: Vec<_> = list.flatten().collect();
     // Half-written files of a process that was killed.
-    for e in list.iter().filter(|e| e.file_name().to_str().and_then(|n| n.strip_suffix(".tmp")?.get(..10)).is_some_and(|id| ['d', 'f', 'r', 's'].iter().any(|k| is_id(id, *k)))) {
+    for e in list.iter().filter(|e| e.file_name().to_str().and_then(|n| n.strip_suffix(".tmp")?.split('.').next()).is_some_and(|id| ['d', 'f', 'r', 's'].iter().any(|k| is_id(id, *k)))) {
         if e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|t| t.as_secs() > 3600)) {
             let _ = std::fs::remove_file(e.path());
         }
@@ -105,8 +105,16 @@ pub fn id(kind: char, v: &Value) -> String {
     format!("{kind}_{:08x}", (h >> 32) as u32 ^ h as u32)
 }
 
+/// The handle under which `v` is stored, or would be. Handles are short, so if another thing has the
+/// same, this one gets twice the digits.
+pub fn name(kind: char, v: &Value) -> String {
+    let short = id(kind, v);
+    let text = v.to_string();
+    if text_of(&short).is_none_or(|t| t == text) { short } else { format!("{kind}_{:016x}", hash(&text)) }
+}
+
 pub fn put(kind: char, v: &Value) -> String {
-    put_as(id(kind, v), v)
+    put_as(name(kind, v), v)
 }
 
 /// Store under a handle made from something else, such as the request that produced `v`.
@@ -138,7 +146,7 @@ pub fn put_as(id: String, v: &Value) -> String {
 
 pub fn is_id(s: &str, kind: char) -> bool {
     let b = s.as_bytes();
-    b.len() == 10 && b[0] == kind as u8 && b[1] == b'_' && b[2..].iter().all(u8::is_ascii_hexdigit)
+    (b.len() == 10 || b.len() == 18) && b[0] == kind as u8 && b[1] == b'_' && b[2..].iter().all(u8::is_ascii_hexdigit)
 }
 
 static LOST: AtomicBool = AtomicBool::new(false);
@@ -153,9 +161,25 @@ pub fn kind(s: &str) -> Option<&'static str> {
     [('d', "design"), ('r', "result"), ('s', "stackup")].into_iter().find(|k| is_id(s, k.0)).map(|k| k.1)
 }
 
-pub fn get(id: &str) -> Result<Value, String> {
+fn text_of(id: &str) -> Option<String> {
     let held = MEMORY.lock().unwrap().get_or_insert_default().all.get(id).map(|x| x.0.clone());
-    let text = held.or_else(|| std::fs::read_to_string(dir()?.join(format!("{id}.json"))).ok());
+    held.or_else(|| std::fs::read_to_string(dir()?.join(format!("{id}.json"))).ok())
+}
+
+/// The oldest results go first when the cache is full, so one that is still in use counts as new.
+fn touch(id: &str) {
+    let now = std::time::SystemTime::now();
+    let _ = dir().ok_or(std::io::ErrorKind::NotFound.into()).and_then(|d| std::fs::File::options().append(true).open(d.join(format!("{id}.json")))).and_then(|f| {
+        let old = f.metadata()?.modified()?.elapsed().is_ok_and(|t| t.as_secs() > 600);
+        if old { f.set_modified(now) } else { Ok(()) }
+    });
+}
+
+pub fn get(id: &str) -> Result<Value, String> {
+    let text = text_of(id);
+    if text.is_some() && (is_id(id, 'r') || is_id(id, 'f')) {
+        touch(id);
+    }
     text.and_then(|t| serde_json::from_str(&t).ok()).ok_or_else(|| format!("unknown handle {id}; {}", if is_id(id, 'r') { "simulate the design again" } else { "send the full definition again" }))
 }
 
@@ -172,6 +196,17 @@ mod tests {
             let v = serde_json::json!(x / 3.0);
             assert_eq!(serde_json::from_str::<Value>(&v.to_string()).unwrap(), v);
         }
+    }
+
+    /// Two designs with the same short handle, found by trying: one would have been taken for the other.
+    #[test]
+    fn no_handle_stands_for_two_things() {
+        let mut seen = HashMap::new();
+        let (a, b) = (0..400_000u32).find_map(|n| { let v = serde_json::json!({"collision test": n}); seen.insert(id('d', &v), n).map(|m| (serde_json::json!({"collision test": m}), v)) }).unwrap();
+        assert_eq!(id('d', &a), id('d', &b));
+        let (x, y) = (put('d', &a), put('d', &b));
+        assert!(x != y && is_id(&x, 'd') && is_id(&y, 'd'), "{x} {y}");
+        assert_eq!((get(&x).unwrap(), get(&y).unwrap(), put('d', &a), put('d', &b)), (a, b, x, y));
     }
 
     #[test]

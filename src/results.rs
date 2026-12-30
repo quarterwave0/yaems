@@ -3,6 +3,7 @@ use crate::antenna::{Field, Pattern, dbi};
 use crate::sim::{Power, Rational};
 use crate::store;
 use crate::tools::num;
+use crate::verdict::{Verdict, Worst};
 use faer::{Mat, c64, linalg::solvers::Solve};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -88,7 +89,7 @@ impl Check {
 
     pub fn new(old: &Results, new: &Results, before: String) -> Self {
         let (a, b) = (old.band.0.max(new.band.0), old.band.1.min(new.band.1));
-        let grid = new.grid(a, b, 600);
+        let grid = new.fine(a, b, 600);
         let want: Vec<Vec<c64>> = grid.iter().map(|f| new.matrix(*f)).collect();
         // Beyond the band the fit is a guess, so points shifted out of it do not count.
         let off = |d: f64| grid.iter().zip(&want).filter(|(f, _)| (a..=b).contains(&(**f * (1.0 + d)))).map(|(f, w)| {
@@ -164,6 +165,12 @@ pub fn check_pairs(ports: &[u32], pairs: &[[u32; 2]]) -> Result<(), String> {
     Ok(())
 }
 
+/// How the warning on ports that radiate begins.
+pub const THICK: &str = "ports on a layer this thick";
+
+/// Dips below this many decibels are not followed further down: no board gets there.
+const DEEP: f64 = -40.0;
+
 /// Watts per watt sent that the power figures may be off by.
 const ROUNDING: f64 = 1e-6;
 
@@ -229,6 +236,12 @@ impl Goal {
         if self.toward.is_some() && !matches!(t, Trace::Far(Far::Gain | Far::Realized, _)) {
             return Err(format!("goal {}: toward only applies to Gain and Realized", self.s));
         }
+        if let Some([th, ph]) = self.toward.filter(|d| !(d[0].abs() <= 180.0 && d[1].abs() <= 360.0)) {
+            return Err(format!("goal {}: toward is [theta, phi] in degrees, theta from 0 (straight up) to 180 and phi up to 360, but is [{}, {}]", self.s, num(th), num(ph)));
+        }
+        if let Some((max, min)) = self.max_db.zip(self.min_db).filter(|(max, min)| min > max) {
+            return Err(format!("goal {}: no value is both at most {} and at least {}; swap max_db and min_db, or make two goals of it", self.s, num(max), num(min)));
+        }
         Ok(if pct { (None, self.min_pct) } else { (self.max_db, self.min_db) })
     }
 }
@@ -247,7 +260,22 @@ pub fn db(z: c64) -> f64 {
     20.0 * z.norm().max(1e-10).log10()
 }
 
-fn ghz(f: f64) -> String {
+/// To six figures, as bands are given to a megahertz or finer.
+pub fn ghz(f: f64) -> String {
+    six(f / 1e9)
+}
+
+pub fn six(v: f64) -> String {
+    if v == 0.0 || !v.is_finite() {
+        return v.to_string();
+    }
+    let digits = (5 - v.abs().log10().floor() as i32).clamp(0, 9) as usize;
+    let s = format!("{v:.digits$}");
+    if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').into() } else { s }
+}
+
+/// Where a curve peaks or dips, which is not known as finely as a band is given.
+fn at_ghz(f: f64) -> String {
     num(f / 1e9)
 }
 
@@ -262,6 +290,56 @@ impl Results {
         g.sort_by(f64::total_cmp);
         g.dedup();
         g
+    }
+
+    /// The same with more points close to where the solver ran: a resonance much narrower than the
+    /// steps lies next to one of these, or the sweep would not know of it.
+    fn fine(&self, from: f64, to: f64, n: usize) -> Vec<f64> {
+        let mut g = self.grid(from, to, n);
+        let step = (to - from) / n as f64;
+        let near = self.samples.iter().flat_map(|s| (1..=5).flat_map(move |k| [-1.0, 1.0].map(|d| s + d * step * 0.25f64.powi(k))));
+        g.extend(near.filter(|f| *f > from && *f < to));
+        g.sort_by(f64::total_cmp);
+        g.dedup();
+        g
+    }
+
+    /// Adds to a curve its true peaks and dips, which lie between the points. No dip already deeper
+    /// than `deep` gets any deeper.
+    fn sharpen(c: Vec<(f64, f64)>, deep: f64, at: impl Fn(f64) -> f64) -> Vec<(f64, f64)> {
+        let mut found: Vec<(f64, f64)> = vec![];
+        for p in c.windows(3) {
+            let sign = if p[1].1 >= p[0].1 && p[1].1 > p[2].1 { 1.0 } else if p[1].1 <= p[0].1 && p[1].1 < p[2].1 && p[1].1 > deep { -1.0 } else { continue };
+            let (mut a, mut top, mut b) = (p[0].0, p[1], p[2].0);
+            // Each step halves the wider side, or keeps the better point.
+            for _ in 0..40 {
+                if b - a < 1e-7 * b || p.iter().any(|x| !x.1.is_finite()) {
+                    break;
+                }
+                let right = b - top.0 > top.0 - a;
+                let f = if right { 0.5 * (top.0 + b) } else { 0.5 * (a + top.0) };
+                let v = at(f);
+                if sign * v > sign * top.1 {
+                    (a, b) = if right { (top.0, b) } else { (a, top.0) };
+                    let small = (v - top.1).abs() < 1e-4;
+                    top = (f, v);
+                    if small {
+                        break;
+                    }
+                } else if right {
+                    b = f;
+                } else {
+                    a = f;
+                }
+            }
+            if top.0 != p[1].0 {
+                found.push(top);
+            }
+        }
+        let mut c = c;
+        c.extend(found);
+        c.sort_by(|a, b| a.0.total_cmp(&b.0));
+        c
     }
 
     pub fn trace(&self, name: &str, pairs: &[[u32; 2]]) -> Result<Trace, String> {
@@ -358,6 +436,29 @@ impl Results {
         store::get(&self.check.as_ref()?.before).and_then(from_value).ok()
     }
 
+    /// Whether it says itself that such goals cannot be judged by it.
+    pub fn doubt(&self, goals: &[Goal]) -> bool {
+        let far = goals.iter().any(|g| matches!(self.trace(&g.s, &[]), Ok(Trace::Far(..))));
+        self.cut || self.notes.iter().any(|n| n.contains("do not trust it") && (far || !n.contains("do not trust its")))
+    }
+
+    /// What signoff found out about its own error.
+    pub fn convergence(&self) -> Option<String> {
+        let c = self.check.as_ref()?;
+        let mut out = format!("{}: from {} to {} unknowns S moved by up to {} at {} GHz", if c.settled() { "converged" } else { "NOT converged" }, c.unknowns, self.unknowns, format_args!("{:.1$}", c.moved, if c.moved < 0.01 { 4 } else { 3 }), at_ghz(c.at));
+        if c.rest < 0.6 * c.moved {
+            write!(out, ", mostly a shift of {:+.2}% in frequency", 100.0 * c.shift).unwrap();
+        }
+        // The ports may do more to S than the mesh.
+        let ports = self.notes.iter().any(|n| n.starts_with(THICK) || n.starts_with("result creates power"));
+        let error = c.error().max(self.err);
+        write!(out, ". {} good to about {:.2$}", if ports { "The ports are worse than the mesh, see the warning; by the mesh alone S would be" } else { "S is" }, error, if error < 0.1 { 3 } else { 2 }).unwrap();
+        if c.steep.0 > 0.5 * error {
+            write!(out, ", mostly as 0.1% in frequency makes {:.3} at {} GHz", c.steep.0, at_ghz(c.steep.1)).unwrap();
+        }
+        Some(out)
+    }
+
     /// Whether the patterns that belong to it are still stored, and readable.
     pub fn whole(&self) -> bool {
         self.fields.is_none() || self.pattern().is_some()
@@ -407,15 +508,18 @@ impl Results {
     /// A trace towards a direction, where that has a meaning.
     fn curve_to(&self, t: Trace, pairs: &[[u32; 2]], from: f64, to: f64, toward: Option<[f64; 2]>) -> Vec<(f64, f64)> {
         let Trace::Far(kind, port) = t else { return self.curve(t, pairs, from, to) };
-        let n = if from == to { 0 } else { 40 };
-        (0..=n).map(|i| from + (to - from) * i as f64 / n.max(1) as f64).map(|f| (f, self.far(kind, f, port, toward))).collect()
+        let at = |f: f64| self.far(kind, f, port, toward);
+        let fs = if from == to { vec![from] } else { self.fine(from, to, 40) };
+        Self::sharpen(fs.into_iter().map(|f| (f, at(f))).collect(), f64::NEG_INFINITY, at)
     }
 
     pub fn curve(&self, t: Trace, pairs: &[[u32; 2]], from: f64, to: f64) -> Vec<(f64, f64)> {
         if let Trace::Far(..) = t {
             return self.curve_to(t, pairs, from, to, None);
         }
-        self.grid(from, to, 1000).into_iter().map(|f| (f, db(self.value(&self.matrix(f), t, pairs)))).collect()
+        let at = |f: f64| db(self.value(&self.matrix(f), t, pairs));
+        let fs = if from == to { vec![from] } else { self.fine(from, to, 1000) };
+        Self::sharpen(fs.into_iter().map(|f| (f, at(f))).collect(), DEEP, at)
     }
 
     pub fn clip(&self, from_ghz: Option<f64>, to_ghz: Option<f64>) -> Result<(f64, f64), String> {
@@ -429,43 +533,50 @@ impl Results {
         Ok((a.max(self.band.0), b.min(self.band.1)))
     }
 
-    /// Pass or fail with the worst point. Returns whether it passed.
-    pub fn goal(&self, g: &Goal, pairs: &[[u32; 2]]) -> Result<(String, bool), String> {
+    /// The verdict on a goal, with its worst point, and whether the mesh may be off by more than it has
+    /// to spare.
+    pub fn goal(&self, g: &Goal, pairs: &[[u32; 2]]) -> Result<(String, Verdict, bool), String> {
         let t = self.trace(&g.s, pairs)?;
         let (a, b) = self.clip(g.from_ghz, g.to_ghz)?;
         let (max, min) = g.limits(t)?;
         let c = self.curve_to(t, pairs, a, b, g.toward);
+        let old = self.before().map(|o| o.curve_to(t, pairs, a, b, g.toward));
+        let all = Worst::new(self, g, pairs)?;
         let mut out = format!("{} {}-{} GHz", self.label(t), ghz(a), ghz(b));
         if let Some(d) = g.toward {
             write!(out, " toward theta {} phi {}", num(d[0]), num(d[1])).unwrap();
         }
-        let mut ok = true;
+        let (mut end, mut near) = (Verdict::Pass, false);
         let (unit, digits) = match t {
             Trace::Far(Far::Eff | Far::Total, _) => ("%", 1),
             Trace::Far(..) => ("dBi", 2),
             _ => ("dB", 2),
         };
-        for (lim, worst, sign, word) in [
-            (max, c.iter().copied().fold((a, f64::NEG_INFINITY), |m, x| if x.1 > m.1 { x } else { m }), 1.0, "<="),
-            (min, c.iter().copied().fold((a, f64::INFINITY), |m, x| if x.1 < m.1 { x } else { m }), -1.0, ">="),
-        ] {
+        let most = |c: &[(f64, f64)], sign: f64| c.iter().copied().fold((a, -sign * f64::INFINITY), |m, x| if sign * x.1 > sign * m.1 { x } else { m });
+        for (lim, sign, word) in [(max, 1.0, "<="), (min, -1.0, ">=")] {
             let Some(lim) = lim else { continue };
-            let miss = sign * (worst.1 - lim);
-            ok &= miss <= 0.0;
-            write!(out, " {word} {lim} {unit}: {}", if miss <= 0.0 { "PASS" } else { "FAIL" }).unwrap();
+            let worst = most(&c, sign);
+            let one = Worst { margin: sign * (lim - worst.1), ..all };
+            let is = one.verdict();
+            end = end.max(is);
+            near |= one.near();
+            write!(out, " {word} {lim} {unit}: {}", is.word()).unwrap();
             if worst.1.is_finite() {
-                write!(out, " worst {:.digits$} at {}", worst.1, ghz(worst.0)).unwrap();
-                if let Some(old) = self.before() {
-                    let c = old.curve_to(t, pairs, a, b, g.toward);
-                    let was = c.iter().map(|x| x.1).fold(-sign * f64::INFINITY, |m, x| if sign * x > sign * m { x } else { m });
-                    let flip = (sign * (was - lim) <= 0.0) != (miss <= 0.0);
-                    write!(out, " ({was:.digits$} on the coarser mesh{})", if flip { ", so too close to call" } else { "" }).unwrap();
+                write!(out, " worst {:.digits$}", worst.1).unwrap();
+                if is == Verdict::Close {
+                    write!(out, " +-{:.digits$}", one.error.max(0.1f64.powi(digits as i32))).unwrap();
+                }
+                write!(out, " at {}", if worst.0 == a || worst.0 == b { ghz(worst.0) } else { at_ghz(worst.0) }).unwrap();
+                if let Some(old) = &old {
+                    write!(out, " ({:.digits$} on the coarser mesh{})", most(old, sign).1, if all.settled { "" } else { ", so not converged here" }).unwrap();
+                } else if one.near() && is != Verdict::Close {
+                    write!(out, ", but this mesh may be off by {:.digits$}", one.error).unwrap();
                 }
             } else {
-                write!(out, ", {}", self.silent(t).unwrap_or_else(|| format!("nothing radiated that way at {}", ghz(worst.0)))).unwrap();
+                write!(out, ", {}", self.silent(t).unwrap_or_else(|| format!("nothing radiated that way at {}", at_ghz(worst.0)))).unwrap();
             }
         }
-        Ok((out, ok))
+        Ok((out, end, near))
     }
 
     /// Whether a goal's band was simulated at all.
@@ -486,7 +597,7 @@ impl Results {
         let c = self.curve(t, pairs, self.band.0, self.band.1);
         let lo = c.iter().copied().fold((0.0, f64::MAX), |m, x| if x.1 < m.1 { x } else { m });
         let hi = c.iter().copied().fold((0.0, f64::MIN), |m, x| if x.1 > m.1 { x } else { m });
-        format!("{} min {:.1} at {}, max {:.1} at {}", self.label(t), lo.1, ghz(lo.0), hi.1, ghz(hi.0))
+        format!("{} min {:.1} at {}, max {:.1} at {}", self.label(t), lo.1, at_ghz(lo.0), hi.1, at_ghz(hi.0))
     }
 
     /// One line on a trace over the whole band.
@@ -499,20 +610,20 @@ impl Results {
         if self.band.0 == self.band.1 {
             write!(out, " {:.2} dB", hi.1).unwrap();
         } else if reflect {
-            write!(out, " min {:.1} dB at {}, max {:.1} at {}", lo.1, ghz(lo.0), hi.1, ghz(hi.0)).unwrap();
+            write!(out, " min {:.1} dB at {}, max {:.1} at {}", lo.1, at_ghz(lo.0), hi.1, at_ghz(hi.0)).unwrap();
             let spans = spans(&c, |v| v <= -10.0);
             if spans.len() == 1 && spans[0] == (self.band.0, self.band.1) {
                 out += "; below -10 throughout";
             } else if spans.is_empty() {
                 out += "; never below -10";
             } else {
-                let s: Vec<_> = spans.iter().take(4).map(|s| format!("{}-{}", ghz(s.0), ghz(s.1))).collect();
+                let s: Vec<_> = spans.iter().take(4).map(|s| format!("{}-{}", at_ghz(s.0), at_ghz(s.1))).collect();
                 write!(out, "; below -10 at {}", s.join(", ")).unwrap();
             }
         } else {
-            write!(out, " max {:.2} dB at {}, min {:.1} at {}", hi.1, ghz(hi.0), lo.1, ghz(lo.0)).unwrap();
+            write!(out, " max {:.2} dB at {}, min {:.1} at {}", hi.1, at_ghz(hi.0), lo.1, at_ghz(lo.0)).unwrap();
             if lo.1 < hi.1 - 3.0 && hi.1 > -20.0 {
-                let s: Vec<_> = spans(&c, |v| v >= hi.1 - 3.0).iter().take(4).map(|s| format!("{}-{}", ghz(s.0), ghz(s.1))).collect();
+                let s: Vec<_> = spans(&c, |v| v >= hi.1 - 3.0).iter().take(4).map(|s| format!("{}-{}", at_ghz(s.0), at_ghz(s.1))).collect();
                 write!(out, "; within 3 dB of max at {}", s.join(", ")).unwrap();
             }
         }
@@ -572,7 +683,7 @@ impl Results {
     /// Largest singular value over the band: above 1 the result creates power.
     pub fn gain(&self) -> f64 {
         let n = self.ports.len();
-        self.grid(self.band.0, self.band.1, 60).iter().map(|f| {
+        self.fine(self.band.0, self.band.1, 60).iter().map(|f| {
             let m = self.matrix(*f);
             Mat::from_fn(n, n, |i, j| m[i * n + j]).singular_values().map_or(1.0, |s| s[0])
         }).fold(0.0, f64::max)
@@ -613,17 +724,20 @@ impl Results {
         Ok(out)
     }
 
-    pub fn touchstone(&self, points: usize) -> String {
+    pub fn touchstone(&self, points: usize, band: (f64, f64)) -> String {
         let n = self.ports.len();
         // Readers number the columns, so go by port id whatever the order in the design.
         let mut order: Vec<usize> = (0..n).collect();
         order.sort_by_key(|i| self.ports[*i].0);
         let same = self.ports.iter().all(|p| p.1 == self.ports[0].1);
         let mut out = format!("! YAEMS {} from {}, fidelity {}\n! ports in order: {:?}\n", env!("CARGO_PKG_VERSION"), self.design, self.fidelity, order.iter().map(|i| self.ports[*i].0).collect::<Vec<_>>());
+        for w in self.convergence().iter().chain(&self.notes) {
+            writeln!(out, "! {}", w.replace('\n', " ")).unwrap();
+        }
         // Version 1 files hold one reference impedance, so renormalize when ports differ.
         let r0 = if same { self.ports[0].1 } else { 50.0 };
         writeln!(out, "# Hz S RI R {r0}").unwrap();
-        let grid: Vec<f64> = if self.band.0 == self.band.1 { vec![self.band.0] } else { (0..points).map(|i| self.band.0 + (self.band.1 - self.band.0) * i as f64 / (points - 1) as f64).collect() };
+        let grid: Vec<f64> = if band.0 == band.1 { vec![band.0] } else { (0..points).map(|i| band.0 + (band.1 - band.0) * i as f64 / (points - 1) as f64).collect() };
         for f in grid {
             let m = self.renormalize(&self.matrix(f), r0);
             let m: Vec<c64> = (0..n * n).map(|k| m[order[k / n] * n + order[k % n]]).collect();
@@ -736,7 +850,7 @@ mod tests {
         assert_eq!([v("S31"), v("Sdd21"), v("Scc21"), v("Scd21"), v("Sdd11")], [0.5, 0.5, 0.5, 0.0, 0.0]);
         assert!(r.trace("S91", &p).is_err() && r.trace("Sdd31", &p).is_err() && r.trace("foo", &p).is_err());
         let g = Goal { s: "Sdd21".into(), from_ghz: None, to_ghz: None, max_db: None, min_db: Some(-7.0), min_pct: None, toward: None };
-        assert!(r.goal(&g, &p).unwrap().1);
+        assert_eq!(r.goal(&g, &p).unwrap().1, Verdict::Pass);
     }
 
     #[test]
@@ -747,7 +861,7 @@ mod tests {
         let g = (45.0 - 50.0) / 95.0;
         let want = g * (1.0 - 0.25) / (1.0 - g * g * 0.25);
         assert!((m[0].re - want).abs() < 1e-12, "{} {want}", m[0].re);
-        assert!(r.touchstone(1).contains("# Hz S RI R 45"));
+        assert!(r.touchstone(1, r.band).contains("# Hz S RI R 45"));
     }
 
     /// A small true shift in a band narrower than the shifts that are tried.
@@ -769,7 +883,7 @@ mod tests {
     #[test]
     fn touchstone_goes_by_port_number() {
         let mut r = four_port();
-        let want = r.touchstone(1);
+        let want = r.touchstone(1, r.band);
         // The same lines with the ports listed as 3, 1, 4, 2.
         r.ports = vec![(3, 45.0), (1, 45.0), (4, 45.0), (2, 45.0)];
         let mut m = vec![c64::ZERO; 16];
@@ -777,6 +891,6 @@ mod tests {
             m[i * 4 + j] = c64::new(0.5, 0.0);
         }
         r.fit = Rational::fit(&[1e9], &[m]);
-        assert_eq!(r.touchstone(1), want);
+        assert_eq!(r.touchstone(1, r.band), want);
     }
 }

@@ -36,9 +36,10 @@ mod spare;
 mod stack;
 mod store;
 mod tools;
+mod verdict;
 mod wiring;
 
-use std::io::Read;
+use std::io::{IsTerminal, Read, Write};
 use std::process::ExitCode;
 
 const USAGE: &str = "yaems: RF simulation for PCBs, built for agents
@@ -50,7 +51,9 @@ const USAGE: &str = "yaems: RF simulation for PCBs, built for agents
   yaems <tool> --help       what it does and which arguments it takes
   yaems format              the full guide to designs and arguments
   yaems report <design.json, d_... or r_...> \"what went wrong\"
-                            write a file that lets others repeat a problem; sends nothing";
+                            write a file that lets others repeat a problem; sends nothing
+
+The exit code is 0 when there is an answer, be it that a goal is missed, and 1 after an error.";
 
 fn main() -> ExitCode {
     if let Err(e) = compute::limit() {
@@ -64,30 +67,55 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         [] | ["help" | "-h" | "--help"] => Ok(USAGE.into()),
+        [what, "help" | "-h" | "--help"] | ["help", what] => usage(what),
         ["format"] => Ok(include_str!("../docs/FORMAT.md").trim_end().into()),
         ["version" | "-V" | "--version"] => Ok(format!("yaems {}, solver {}", env!("CARGO_PKG_VERSION"), tools::SOLVER)),
-        [tool, "help" | "-h" | "--help"] => usage(tool),
+        ["report"] => Err("report: name a design file, or the handle d_... or r_... of what went wrong".into()),
         ["report", what] => report::report(what, ""),
         ["report", what, ref note @ ..] => report::report(what, &note.join(" ")),
-        ["check", path, ref rest @ ..] => design::check(path, rest == ["--json"]),
-        [tool, ref rest @ ..] if rest.len() < 2 => run_tool(tool, rest.first().copied()),
-        _ => Err(USAGE.into()),
+        ["check", ref rest @ ..] => check(rest),
+        ["mcp" | "format" | "version" | "-V" | "--version", extra, ..] => Err(format!("\"{}\" takes no \"{extra}\"", args[0])),
+        [tool, ..] if !is_tool(tool) => Err(unknown(tool)),
+        [_, option, ..] if option.len() > 1 && option.starts_with('-') => Err(format!("unknown option {option}; what a tool should do goes into its JSON arguments, see yaems {} --help", args[0])),
+        [tool] => run_tool(tool, None),
+        [tool, path] => run_tool(tool, Some(path)),
+        [tool, _, extra, ..] => Err(format!("yaems {tool} takes one file, so what is \"{extra}\"?")),
     };
+    // Whoever reads this may have seen enough, as `head` has.
     match out {
         Ok(s) => {
-            println!("{s}");
+            let _ = writeln!(std::io::stdout(), "{s}");
             ExitCode::SUCCESS
         }
         Err(e) => {
-            eprintln!("{e}");
+            let _ = writeln!(std::io::stderr(), "{e}");
             ExitCode::FAILURE
         }
     }
 }
 
+fn is_tool(name: &str) -> bool {
+    tools::list().as_array().unwrap().iter().any(|t| t["name"] == name)
+}
+
+fn unknown(name: &str) -> String {
+    format!("unknown command \"{name}\"; there are mcp, check, line, simulate, optimize, query, dc, format, report and version, and yaems help tells more")
+}
+
+fn check(args: &[&str]) -> Result<String, String> {
+    if let Some(o) = args.iter().find(|a| a.starts_with("--") && **a != "--json") {
+        return Err(format!("unknown option {o}; check takes --json only"));
+    }
+    let files: Vec<&&str> = args.iter().filter(|a| !a.starts_with("--")).collect();
+    let [path] = files[..] else { return Err(if files.is_empty() { "check: name a design file".into() } else { "check takes one design at a time".into() }) };
+    design::check(path, args.len() > 1)
+}
+
 fn usage(name: &str) -> Result<String, String> {
     let all = tools::list();
-    let Some(t) = all.as_array().unwrap().iter().find(|t| t["name"] == name) else { return Err(USAGE.into()) };
+    let Some(t) = all.as_array().unwrap().iter().find(|t| t["name"] == name) else {
+        return if ["mcp", "check", "format", "report", "version", "help"].contains(&name) { Ok(USAGE.into()) } else { Err(unknown(name)) };
+    };
     let need = t["inputSchema"]["required"].as_array().cloned().unwrap_or_default();
     let mut out = format!("{}\n", t["description"].as_str().unwrap_or(""));
     for (k, v) in t["inputSchema"]["properties"].as_object().unwrap() {
@@ -100,19 +128,32 @@ fn usage(name: &str) -> Result<String, String> {
 }
 
 fn run_tool(name: &str, path: Option<&str>) -> Result<String, String> {
-    if !tools::list().as_array().unwrap().iter().any(|t| t["name"] == name) {
-        return Err(USAGE.into());
-    }
-    let args = match path {
-        // A bare design will do.
+    // Not arguments but a bare design, which will do for all that take one. It may well be one with
+    // a mistake, so any of its fields tells.
+    let takes = ["simulate", "optimize", "dc"].contains(&name);
+    let bare = |v: &serde_json::Value| takes && v.get("design").is_none() && ["stackup", "copper", "ports", "params"].iter().any(|k| v.get(k).is_some());
+    let args = match path.filter(|p| *p != "-") {
+        // A handle is a design too, or a result to look into.
+        Some(p) if takes && store::is_id(p, 'd') => serde_json::json!({"design": p}),
+        Some(p) if name == "query" && store::kind(p).is_some() => serde_json::json!({"result": p}),
         Some(p) => match design::read(p)? {
-            d if d.get("design").is_none() && d.get("copper").is_some() => serde_json::json!({"design": p}),
+            d if bare(&d) => serde_json::json!({"design": p}),
             args => args,
         },
         None => {
+            let mut stdin = std::io::stdin();
+            if stdin.is_terminal() {
+                eprintln!("type the arguments as JSON and end with {}, or name a file", if cfg!(windows) { "Ctrl-Z and Enter" } else { "Ctrl-D" });
+            }
             let mut text = String::new();
-            std::io::stdin().read_to_string(&mut text).map_err(|e| format!("stdin: {e}"))?;
-            args::parse_once(&text).map_err(|e| format!("stdin: {e}"))?
+            stdin.read_to_string(&mut text).map_err(|e| format!("stdin: {e}"))?;
+            if text.trim().is_empty() {
+                return Err(format!("no arguments: name a JSON file or send them on stdin; yaems {name} --help lists them"));
+            }
+            match args::parse_once(&text).map_err(|e| format!("stdin: {e}"))? {
+                d if bare(&d) => serde_json::json!({"design": d}),
+                args => args,
+            }
         }
     };
     let out = tools::call(name, &args, &|| false).unwrap();

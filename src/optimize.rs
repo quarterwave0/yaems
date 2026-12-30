@@ -15,6 +15,8 @@ struct Watched {
     limits: (Option<f64>, Option<f64>),
     fs: Vec<f64>,
     goal: Goal,
+    /// The band that these cover, GHz.
+    band: (f64, f64),
     scale: f64,
 }
 
@@ -28,6 +30,8 @@ pub struct Search<'a> {
     shift: Vec<f64>,
     /// Per param, then per point of all goals in turn: the rest of the effect.
     slope: Vec<Slope>,
+    /// Params without any effect.
+    idle: Vec<bool>,
 }
 
 /// Where the search stands: params, as change relative to the start, and what was simulated there.
@@ -67,9 +71,9 @@ impl<'a> Search<'a> {
                 (_, Some(low)) => (low.abs() / 6.0).clamp(0.05, 1.0),
                 _ => 1.0,
             };
-            Ok(Watched { trace, limits, fs: (0..=n).map(|i| a + (b - a) * i as f64 / n.max(1) as f64).collect(), goal: g.clone(), scale })
+            Ok(Watched { trace, limits, fs: (0..=n).map(|i| a + (b - a) * i as f64 / n.max(1) as f64).collect(), goal: g.clone(), band: (a / 1e9, b / 1e9), scale })
         }).collect::<Result<_, String>>()?;
-        Ok(Self { pairs, watched, shift: vec![], slope: vec![] })
+        Ok(Self { pairs, watched, shift: vec![], slope: vec![], idle: vec![] })
     }
 
     /// The simulated value at a point of a goal.
@@ -104,7 +108,50 @@ impl<'a> Search<'a> {
         }).collect()
     }
 
-    pub fn point(&self, at: Vec<f64>, r: Results) -> Point {
+    /// Margin of each goal at its worst point, wherever that is in the widened band, and its frequency.
+    fn truth(&self, r: &Results) -> Vec<(f64, f64)> {
+        self.watched.iter().map(|w| {
+            let g = Goal { from_ghz: Some(w.band.0), to_ghz: Some(w.band.1), ..w.goal.clone() };
+            r.margin(&g, self.pairs).map_or((f64::MIN, 0.0), |m| (m.0 / w.scale, m.2))
+        }).collect()
+    }
+
+    /// How good a result is by the worst points of its goals.
+    pub fn merit(&self, r: &Results) -> f64 {
+        score(&self.truth(r).iter().map(|t| t.0).collect::<Vec<_>>())
+    }
+
+    /// Adds the worst point of each goal to the model where this lies unseen between its points. There
+    /// the effect of the params is taken from the points next to it.
+    fn watch(&mut self, r: &Results) {
+        let seen = self.values(r);
+        let have = self.margins(|_, k, _| seen[k]);
+        let mut k = 0;
+        for (g, (worst, f)) in self.truth(r).into_iter().enumerate() {
+            let n = self.watched[g].fs.len();
+            if have[g] - worst > 0.1 && n < 4 * POINTS {
+                let fs = &mut self.watched[g].fs;
+                let i = fs.partition_point(|x| *x < f);
+                for s in &mut self.slope {
+                    let (a, b) = (i.saturating_sub(1), i.min(n - 1));
+                    let part = if fs[b] > fs[a] { (f - fs[a]) / (fs[b] - fs[a]) } else { 0.0 };
+                    let v = s[k + a] * (1.0 - part) + s[k + b] * part;
+                    s.insert(k + i, v);
+                }
+                fs.insert(i, f);
+            }
+            k += self.watched[g].fs.len();
+        }
+    }
+
+    /// Bring a point up to date with what the model looks at.
+    pub fn renew(&self, p: &mut Point) {
+        p.seen = self.values(&p.r);
+        p.score = score(&self.margins(|_, k, _| p.seen[k]));
+    }
+
+    pub fn point(&mut self, at: Vec<f64>, r: Results) -> Point {
+        self.watch(&r);
         let seen = self.values(&r);
         let score = score(&self.margins(|_, k, _| seen[k]));
         Point { at, r, score, seen }
@@ -118,6 +165,7 @@ impl<'a> Search<'a> {
     /// Learn the effect of the next param from a run with only that one changed, by `step`.
     pub fn learn(&mut self, from: &Point, moved: &Results, step: f64) {
         let base = &from.r;
+        self.idle.push(moved.fit.agrees(&base.fit));
         let grid: Vec<f64> = (0..=60).map(|i| base.band.0 + (base.band.1 - base.band.0) * i as f64 / 60.0).collect();
         let to: Vec<Vec<c64>> = grid.iter().map(|f| moved.matrix(*f)).collect();
         let off = |by: f64| -> f64 {
@@ -167,13 +215,13 @@ impl<'a> Search<'a> {
     /// Put right what the model said about a point that is now simulated.
     pub fn correct(&mut self, base: &Point, at: &[f64], r: &Results) {
         let d: Vec<f64> = at.iter().zip(&base.at).map(|(a, b)| a - b).collect();
-        let len: f64 = d.iter().map(|x| x * x).sum();
+        let len: f64 = d.iter().zip(&self.idle).filter(|x| !x.1).map(|x| x.0 * x.0).sum();
         if len == 0.0 {
             return;
         }
         let now = self.values(r);
         let miss: Vec<c64> = self.watched.iter().flat_map(|w| w.fs.iter().map(move |f| (w, *f))).enumerate().map(|(k, (w, f))| now[k] - self.model(base, &d, w, k, f)).collect();
-        for (s, d) in self.slope.iter_mut().zip(&d) {
+        for ((s, d), _) in self.slope.iter_mut().zip(&d).zip(&self.idle).filter(|x| !x.1) {
             s.iter_mut().zip(&miss).for_each(|(s, m)| *s += m * (d / len));
         }
     }
@@ -182,7 +230,7 @@ impl<'a> Search<'a> {
     pub fn propose(&self, base: &Point, reach: f64, bounds: &[(f64, f64)]) -> (Vec<f64>, f64) {
         use rayon::prelude::*;
         let n = base.at.len();
-        let lim: Vec<(f64, f64)> = base.at.iter().zip(bounds).map(|(x, b)| ((x - reach).max(b.0), (x + reach).min(b.1))).collect();
+        let lim: Vec<(f64, f64)> = base.at.iter().zip(bounds).enumerate().map(|(i, (x, b))| if self.idle(i) { (*x, *x) } else { ((x - reach).max(b.0), (x + reach).min(b.1)) }).collect();
         (0..12u64).into_par_iter().map(|start| {
             // Repeatable pseudo-random numbers in 0..1.
             let mut seed = 0x9e3779b97f4a7c15u64.wrapping_mul(start + 1);
@@ -220,7 +268,12 @@ impl<'a> Search<'a> {
     }
 
     pub fn forget(&mut self) {
-        (self.shift, self.slope) = (vec![], vec![]);
+        (self.shift, self.slope, self.idle) = (vec![], vec![], vec![]);
+    }
+
+    /// Whether a param has no effect at all, so that there is no point in changing it.
+    pub fn idle(&self, i: usize) -> bool {
+        self.idle.get(i).is_some_and(|x| *x)
     }
 
     /// How many params the model knows.

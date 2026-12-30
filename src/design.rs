@@ -93,11 +93,16 @@ pub fn read(path: &str) -> Result<Value, String> {
         None => {}
     }
     let mut text = String::new();
-    std::fs::File::open(path).and_then(|f| f.take(MOST + 1).read_to_string(&mut text)).map_err(|e| format!("cannot read {}: {e}", clip(path)))?;
+    std::fs::File::open(path).and_then(|f| f.take(MOST + 1).read_to_string(&mut text)).map_err(|e| format!("cannot read {}: {e}", clip(&whole(path))))?;
     if text.len() as u64 > MOST {
         return Err(format!("{path} is over {} MB, too large for a design", MOST / 1_000_000));
     }
     crate::args::parse_once(&text).map_err(|e| format!("{path}: {e}"))
+}
+
+/// The whole path of a file, as a relative one starts wherever the program was started.
+pub fn whole(path: &str) -> String {
+    std::path::absolute(path).map_or_else(|_| path.into(), |p| p.display().to_string())
 }
 
 /// The start of a text that may be long, to repeat in an error.
@@ -365,7 +370,7 @@ fn entries<T: DeserializeOwned, U>(d: &Map<String, Value>, key: &str, mut f: imp
     let items = v.as_array().ok_or(format!("{key} must be an array"))?;
     let mut out = vec![];
     for (i, item) in items.iter().enumerate() {
-        let raw = args::read::<T>(item).map_err(|e| format!("{key}[{i}]: {e}"))?;
+        let raw = args::read::<T>(item).map_err(|e| format!("{key}[{i}]: {e}{}", if e.ends_with("expected a number") && e.contains("got string") { "; expressions over params are for coordinates and sizes only" } else { "" }))?;
         out.extend(f(raw).map_err(|e| format!("{key}[{i}]: {e}"))?);
         // One entry may stand for many, such as a row of vias.
         if out.len() > MANY {
@@ -1185,7 +1190,12 @@ fn spacing(a: &[Vec<P2>], b: &[Vec<P2>]) -> f64 {
 }
 
 pub fn check(path: &str, as_json: bool) -> Result<String, String> {
-    let v = crate::tools::bare(&read(path)?)?;
+    let mut given = read(path)?;
+    // Arguments for a tool, with the design inside.
+    if given.get("copper").is_none() && let Some(d) = given.get_mut("design").map(Value::take) {
+        given = if let Value::String(p) = d { read(&p)? } else { d };
+    }
+    let v = crate::tools::bare(&given)?;
     let d = Design::parse(&v)?;
     if as_json && !d.made.is_empty() {
         return Err("--json gives the copper as drawn; take widen out first".into());
@@ -1222,8 +1232,14 @@ pub fn check(path: &str, as_json: bool) -> Result<String, String> {
         }
     }
     let mut out = format!("ok: {} copper layers, {} shapes over {} x {}, {} vias, {} ports, {} parts", names.len(), d.shapes.len(), d.unit.bare((hi[0] - lo[0]).max(0.0)), d.unit.len((hi[1] - lo[1]).max(0.0)), d.vias.len(), d.ports.len(), d.parts.len());
-    for w in warnings {
-        out += &format!("\nwarning: {w}");
+    // What would stop a simulation is a mistake too, and only shows when it is prepared.
+    let more = if d.ports.is_empty() { String::new() } else { crate::tools::prepare(&given).map_err(|e| format!("cannot be simulated: {e}"))? };
+    if more.is_empty() {
+        for w in warnings {
+            out += &format!("\nwarning: {w}");
+        }
+    } else {
+        out += &format!("\nsimulation: {more}");
     }
     Ok(out)
 }
