@@ -44,7 +44,7 @@ impl Stack {
         let items = v.as_array().ok_or("stackup must be an array of layers, top to bottom")?;
         let mut out: Vec<Layer> = vec![];
         for (i, item) in items.iter().enumerate() {
-            let r: Raw = crate::args::read(item).map_err(|e| format!("stackup[{i}]: {e}"))?;
+            let r: Raw = crate::args::read(item).map_err(|e| format!("stackup[{i}]: {e}{}", if e.contains("got string") && e.contains("a number") { "; expressions over params are for coordinates and sizes outside the stackup" } else { "" }))?;
             out.push(match (r.copper, r.er) {
                 (Some(name), None) => {
                     if r.h.is_some() || r.tand.is_some() || r.mask {
@@ -95,15 +95,15 @@ impl Stack {
     }
 
     /// Thicknesses that look typed in the wrong unit.
-    pub fn doubts(&self) -> Vec<String> {
+    pub fn doubts(&self, u: crate::design::Unit) -> Vec<String> {
         let h = |i: Option<usize>| i.and_then(|i| self.0.get(i)).and_then(|l| if let Layer::Diel { h, mask: false, .. } = l { Some(*h) } else { None });
         self.0.iter().enumerate().filter_map(|(i, l)| match l {
             Layer::Copper { name, t, .. } => {
                 let near = [h(i.checked_sub(1)), h(Some(i + 1))].into_iter().flatten().reduce(f64::min);
-                let than = if *t > 0.5 || *t < 0.001 { String::new() } else { format!(", more than the {} mm dielectric next to it", near.filter(|h| t > h)?) };
-                Some(format!("copper \"{name}\" is {t} mm thick{than}; 1 oz copper is 0.035 mm, so check t and units"))
+                let than = if *t > 0.5 || *t < 0.001 { String::new() } else { format!(", more than the {} dielectric next to it", u.len(near.filter(|h| t > h)?)) };
+                Some(format!("copper \"{name}\" is {} thick{than}; 1 oz copper is {}, so check t and units", u.len(*t), u.len(0.035)))
             }
-            Layer::Diel { h, .. } => (*h > 20.0).then(|| format!("stackup[{i}] is {h} mm thick; check h and units")),
+            Layer::Diel { h, .. } => (*h > 20.0).then(|| format!("stackup[{i}] is {} thick; check h and units", u.len(*h))),
         }).collect()
     }
 

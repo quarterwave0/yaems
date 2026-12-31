@@ -3,18 +3,18 @@
   "name": "io.github.quarterwave0/yaems",
   "description": "RF simulation for PCBs: S-parameters, antennas, filters, line impedance, voltage drop",
   "repository": {"url": "https://github.com/quarterwave0/yaems", "source": "github"},
-  "version": "0.2.0",
+  "version": "0.2.1",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "@remdemango/yaems",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "runtimeHint": "npx",
       "transport": {"type": "stdio"},
       "packageArguments": [{"type": "positional", "value": "mcp"}],
       "environmentVariables": [
         {"name": "YAEMS_THREADS", "description": "Most processor threads to use", "isRequired": false},
-        {"name": "YAEMS_MEMORY", "description": "Most memory for a solve, GB", "isRequired": false},
+        {"name": "YAEMS_MEMORY", "description": "Most memory for all solves together, GB", "isRequired": false},
         {"name": "YAEMS_GPU", "description": "0 to do without the GPU", "isRequired": false}
       ]
     }

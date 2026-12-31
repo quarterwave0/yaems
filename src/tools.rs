@@ -5,6 +5,7 @@ use crate::design::Design;
 use crate::results::{self, Goal, Results, Trace};
 use crate::sim::{Fidelity, Model};
 use crate::optimize::{Point, Search};
+use crate::verdict::{Verdict, Worst};
 use crate::{antenna, args, dc as conduction, design, store};
 use rayon::prelude::*;
 use serde::Deserialize;
@@ -142,7 +143,7 @@ fn line_tool(args: &Value, stop: Stop) -> ToolResult {
             Err(e) => writeln!(out, "FAILED {e}").unwrap(),
         }
     }
-    for d in stack.doubts() {
+    for d in stack.doubts(design::Unit::of(scale)) {
         writeln!(out, "warning: {d}").unwrap();
     }
     for (n, who) in &notes {
@@ -184,13 +185,17 @@ fn one_line(stack: &Stack, spec: &LineSpec, f_ghz: f64, scale: f64, unit: &str, 
     if let Some(&var) = unknown.first() {
         let z = target.ok_or(format!("{} is \"?\" but there is no target; give z0 or zdiff", var.name()))?;
         let hi = (30.0 * min).max(if var == Var::W { 15.0 } else { 5.0 });
-        g = line::synthesize(stack, &g, f, var, z, (min, hi)).map_err(|e| e + if var == Var::W { "" } else { "; w has the strongest effect" })?;
+        g = line::synthesize(stack, &g, f, var, z, (min, hi), design::Unit::of(scale)).map_err(|e| e + if var == Var::W { "" } else { "; w has the strongest effect" })?;
     }
     if unknown.is_empty() && let Some(z) = target {
         notes.push(format!("the {z} ohm target was not used, as every dimension is given; set one to \"?\" to solve for it"));
     }
     let l = line::analyze(stack, &g, f)?;
     notes.extend(l.notes.iter().cloned());
+    let m = main_mode(&l);
+    if m.zc.im.abs() > 0.15 * m.zc.re {
+        notes.push(format!("at {f_ghz} GHz the resistance of the copper matters as much as its inductance. Impedance, loss and eeff are those of a line with little loss; the true impedance is {:.0} {} j{:.0} ohm", m.zc.re, if m.zc.im < 0.0 { "-" } else { "+" }, m.zc.im.abs()));
+    }
     let mut row = String::new();
     write!(row, "w {}", num(g.w / scale)).unwrap();
     for (n, v) in [("s", g.s), ("gap", g.gap)] {
@@ -202,7 +207,10 @@ fn one_line(stack: &Stack, spec: &LineSpec, f_ghz: f64, scale: f64, unit: &str, 
     let mut slopes = vec![];
     for (var, v) in [(Var::W, Some(g.w)), (Var::S, g.s), (Var::Gap, g.gap)] {
         if v.is_some() {
-            slopes.push(format!("d{} {:+.0}", var.name(), line::slope(stack, &g, f, var)? * scale));
+            let k = line::slope(stack, &g, f, var)? * scale;
+            // Two figures at least, as an ohm per um is much.
+            let digits = if k == 0.0 { 0 } else { (1 - k.abs().log10().floor() as i32).clamp(0, 6) as usize };
+            slopes.push(format!("d{} {k:+.digits$}", var.name()));
         }
     }
     write!(row, " | ohm/{unit}: {}", slopes.join(", ")).unwrap();
@@ -337,6 +345,14 @@ impl Loaded {
         }
     }
 
+    /// Said before anything else a simulation lacks. A design that cannot be read has other troubles.
+    fn has_ports(&self) -> Result<(), String> {
+        if !Design::parse(&self.json).is_ok_and(|d| d.ports.is_empty()) {
+            return Ok(());
+        }
+        Err(format!("this design has no ports, and a simulation needs at least one{}", if self.json.get("dc").is_some() { ". For the voltage drop of its copper use dc" } else { "" }))
+    }
+
     /// Mistakes in goals that need no simulation to see.
     fn check_goals(&self) -> Result<(), String> {
         let ports: Option<Vec<u32>> = self.json["ports"].as_array().and_then(|p| p.iter().map(|p| p["id"].as_u64().map(|i| i as u32)).collect());
@@ -353,8 +369,11 @@ impl Loaded {
             if g.max_db.or(g.min_db).or(g.min_pct).is_none() {
                 return Err(format!("goal {}: give max_db or min_db, or min_pct for an efficiency", g.s));
             }
+            if let Some(f) = [g.from_ghz, g.to_ghz].into_iter().flatten().find(|f| !(0.0..=200.0).contains(f)) {
+                return Err(format!("goal {}: {f} GHz is outside 0 to 200 GHz; from_ghz and to_ghz are in GHz, so 2.4 GHz is 2.4", g.s));
+            }
             if let Some((a, b)) = g.from_ghz.zip(g.to_ghz).filter(|(a, b)| a > b) {
-                return Err(format!("goal {}: from_ghz ({}) must not be above to_ghz ({})", g.s, num(a), num(b)));
+                return Err(format!("goal {}: from_ghz ({}) must not be above to_ghz ({})", g.s, results::six(a), results::six(b)));
             }
         }
         Ok(())
@@ -363,9 +382,18 @@ impl Loaded {
     /// Goals by name, with the band where a name is not enough.
     fn labels(&self) -> Vec<String> {
         self.goals.iter().map(|g| {
-            let same = self.goals.iter().filter(|x| x.s == g.s).count() > 1;
-            let f = |f: Option<f64>| f.map_or(String::new(), num);
-            if same { format!("{}[{}-{}]", g.s, f(g.from_ghz), f(g.to_ghz)) } else { g.s.clone() }
+            let same = |k: fn(&Goal) -> [Option<f64>; 2]| self.goals.iter().filter(|x| x.s == g.s && k(x) == k(g)).count() > 1;
+            if !same(|_| [None; 2]) {
+                return g.s.clone();
+            }
+            let band = match (g.from_ghz.map(results::six), g.to_ghz.map(results::six)) {
+                (Some(a), Some(b)) => format!("[{a}-{b}]"),
+                (Some(a), None) => format!("[from {a}]"),
+                (None, Some(b)) => format!("[to {b}]"),
+                (None, None) => String::new(),
+            };
+            let limit = if same(|g| [g.from_ghz, g.to_ghz]) { g.max_db.map(|m| format!("<={}", num(m))).or(g.min_db.or(g.min_pct).map(|m| format!(">={}", num(m)))) } else { None };
+            format!("{}{band}{}", g.s, limit.unwrap_or_default())
         }).collect()
     }
 
@@ -418,27 +446,118 @@ enum Run {
 
 /// `detail` is given for a single mesh at signoff, whose result says nothing about convergence.
 fn result_key(v: &Value, band: (f64, f64), fidelity: Fidelity, detail: Option<f64>) -> String {
-    store::id('r', &json!([SOLVER, v, band, fidelity, detail]))
+    // With a coil and a capacitor, what 0.2.0 and before stored may have passed by a resonance.
+    let has = |k: &str| v["parts"].as_array().into_iter().flatten().any(|p| p.get(k).is_some());
+    let look = has("l_nh") && has("c_pf");
+    store::id('r', &if look { json!([SOLVER, v, band, fidelity, detail, "tuned"]) } else { json!([SOLVER, v, band, fidelity, detail]) })
 }
 
 fn band_of(sweep: Option<(f64, f64)>, a: &SimArgs) -> Result<(f64, f64), String> {
     let band = match (a.from_ghz, a.to_ghz, sweep) {
         (Some(a), Some(b), _) => (a * 1e9, b * 1e9),
         (a, b, Some(s)) => (a.map_or(s.0, |a| a * 1e9), b.map_or(s.1, |b| b * 1e9)),
-        _ => return Err("give from_ghz and to_ghz, a sweep in the design, or goals with a band".into()),
+        _ => return Err(NO_BAND.into()),
     };
+    if band.0 > band.1 && a.from_ghz.is_some() != a.to_ghz.is_some() {
+        let (have, give) = if a.from_ghz.is_some() { ("to_ghz", "from_ghz") } else { ("from_ghz", "to_ghz") };
+        return Err(format!("{give} is {}, but the sweep of the design has {have} {}; give both", results::ghz(if have == "to_ghz" { band.0 } else { band.1 }), results::ghz(if have == "to_ghz" { band.1 } else { band.0 })));
+    }
     design::check_band(band.0 / 1e9, band.1 / 1e9)?;
     Ok(band)
 }
 
 fn run(v: &Value, a: &SimArgs, left: f64, stop: Stop) -> Result<Run, String> {
     match a.fidelity {
-        Some(Fidelity::Signoff) if a.dry_run => one(v, a, Some(1.0), left, stop),
+        Some(Fidelity::Signoff) if a.dry_run => {
+            // The first mesh alone may be stored, which is not the answer.
+            let band = band_of(Design::parse(v)?.sweep, a)?;
+            let key = result_key(v, band, Fidelity::Signoff, None);
+            match store::get(&key).and_then(results::from_value).ok().filter(|r| r.design == store::name('d', v) && r.asked == band && r.whole()) {
+                Some(r) => Ok(Run::Dry(known(&r, &key))),
+                None => one(v, a, Some(1.0), left, stop),
+            }
+        }
         Some(Fidelity::Signoff) if !a.once => signoff(v, a, left, stop),
         Some(Fidelity::Signoff) => one(v, a, Some(1.0), left, stop),
         _ => one(v, a, None, left, stop),
     }
 }
+
+/// The answer to a dry run of what is stored.
+fn known(r: &Results, key: &str) -> String {
+    format!("valid, already simulated as {key}{}", r.notes.iter().map(|n| format!("\nwarning: {n}")).collect::<String>())
+}
+
+/// What the arguments of `simulate`, `optimize` or `dc` come to when the work is only prepared: an error,
+/// or for a simulation time, memory and warnings, or what it lacks.
+pub fn prepare(args: &Value) -> Result<String, String> {
+    if ["terminals", "temp_c", "plating_um", "max_drop_mv", "board"].iter().any(|k| args.get(k).is_some()) {
+        let (_, v) = rail(args)?;
+        return conduction::check(&v).map(|_| String::new()).map_err(|e| format!("dc: {e}"));
+    }
+    let mut a: SimArgs = if args.get("vary").is_some() {
+        let a: OptimizeArgs = args::read(args)?;
+        Knob::all(&a.vary, &Loaded::new(&a.design)?)?;
+        let sim = a.solve(a.design.clone());
+        SimArgs { goals: a.goals, pairs: a.pairs, ..sim }
+    } else {
+        args::read(args)?
+    };
+    let (mut l, _) = ready(&mut a)?;
+    let sets = match a.set.take() {
+        Some(Set::One(m)) => vec![m],
+        Some(Set::Many(l)) => l,
+        None => vec![],
+    };
+    let all = sets.iter().map(|s| l.set(s)).collect::<Result<Vec<_>, _>>()?;
+    if let Some(v) = all.into_iter().next() {
+        l.json = v;
+    }
+    let sweep = match Design::parse(&l.json)? {
+        // A rail needs none.
+        d if d.ports.is_empty() => return Ok(if l.json.get("dc").is_some() { String::new() } else { "not as it is, for lack of ports".into() }),
+        d => d.sweep,
+    };
+    if sweep.is_none() && (a.from_ghz.is_none() || a.to_ghz.is_none()) {
+        return Ok(format!("not as it is, for lack of a band: {NO_BAND}"));
+    }
+    a.dry_run = true;
+    match run(&l.json, &a, 1e9, &|| false).map_err(|e| format!("cannot be simulated: {e}"))? {
+        Run::Dry(s) => Ok(s.trim_start_matches("valid: ").trim_start_matches("valid, ").to_owned() + &beyond(&l, &a)?),
+        Run::Done { .. } => unreachable!("a dry run"),
+    }
+}
+
+const NO_BAND: &str = "give from_ghz and to_ghz, a sweep in the design, or goals with a band";
+
+/// The design with the goals, pairs and band of a call, looked over, and what the factory may vary.
+fn ready(a: &mut SimArgs) -> Result<(Loaded, Option<fab::Fab>), String> {
+    let mut l = Loaded::new(&a.design)?;
+    if let Some(g) = a.goals.take() {
+        l.goals = g;
+    }
+    if let Some(p) = a.pairs.take() {
+        l.pairs = p;
+    }
+    l.check_goals()?;
+    l.settle_band(a.from_ghz, a.to_ghz);
+    let vary = a.vary_fab.take().map_or(Ok(None), |v| fab::Fab::read(&v))?;
+    if vary.is_some() && l.goals.is_empty() {
+        return Err("vary_fab needs goals to check, such as [{\"s\": \"S11\", \"from_ghz\": 2.4, \"to_ghz\": 2.5, \"max_db\": -10}]".into());
+    }
+    Ok((l, vary))
+}
+
+/// Goals that the band of a call leaves out.
+fn beyond(l: &Loaded, a: &SimArgs) -> Result<String, String> {
+    let band = band_of(Design::parse(&l.json)?.sweep, a)?;
+    let out = |f: Option<f64>| f.is_some_and(|f| f * 1e9 < band.0 * (1.0 - 1e-9) || f * 1e9 > band.1 * (1.0 + 1e-9));
+    let lost: Vec<&str> = l.goals.iter().filter(|g| out(g.from_ghz) || out(g.to_ghz)).map(|g| g.s.as_str()).collect();
+    Ok(if lost.is_empty() { String::new() } else { format!("\nwarning: the band is {} to {} GHz, so a goal that reaches outside would not be checked: {}", results::ghz(band.0), results::ghz(band.1), lost.join(", ")) })
+}
+
+/// How the error of a solve begins that got no memory in time.
+const BUSY: &str = "waited for memory";
 
 /// How much finer than the usual mesh at signoff, step by step. Smaller steps change too little to
 /// tell anything.
@@ -449,13 +568,15 @@ fn signoff(v: &Value, a: &SimArgs, left: f64, stop: Stop) -> Result<Run, String>
     let d = Design::parse(v)?;
     let band = band_of(d.sweep, a)?;
     let key = result_key(v, band, Fidelity::Signoff, None);
-    if let Some(r) = store::get(&key).and_then(results::from_value).ok().filter(|r| r.design == store::id('d', v) && r.asked == band && r.whole()) {
+    if let Some(r) = store::get(&key).and_then(results::from_value).ok().filter(|r| r.design == store::name('d', v) && r.asked == band && r.whole()) {
         return Ok(Run::Done { r, key, cached: true });
     }
     let t = std::time::Instant::now();
     let mut last: Option<(Results, String)> = None;
     let mut why = String::new();
     const TIME: &str = "raise max_s for a finer mesh";
+    // What YAEMS_MEMORY leaves out more memory free would not bring back.
+    let size = if crate::compute::capped() { "a finer mesh would take more memory than YAEMS_MEMORY allows" } else { "a finer mesh would be too large for the memory free now" };
     for detail in LEVELS {
         let (mut r, at) = match one(v, a, Some(detail), left - t.elapsed().as_secs_f64(), stop) {
             Ok(Run::Done { r, key, .. }) => (r, key),
@@ -464,8 +585,8 @@ fn signoff(v: &Value, a: &SimArgs, left: f64, stop: Stop) -> Result<Run, String>
             Err(e) => {
                 why = match &e {
                     // Or of the way of a via through the planes, which the error names first.
-                    e if e.contains("too large for the memory") => "a finer mesh would be too large".into(),
-                    e if e.contains("needs about") => TIME.into(),
+                    e if e.contains("too large for the memory") => size.into(),
+                    e if e.contains("needs about") || e.contains(BUSY) => TIME.into(),
                     e => format!("a finer mesh failed: {e}"),
                 };
                 break;
@@ -480,7 +601,7 @@ fn signoff(v: &Value, a: &SimArgs, left: f64, stop: Stop) -> Result<Run, String>
         }
         if let Some((old, before)) = last.take() {
             if r.band.0 > old.band.0 * 1.001 {
-                r.notes.push(format!("for results from {} GHz up, see the coarser mesh: {before}", num(old.band.0 / 1e9)));
+                r.notes.push(format!("for results from {} GHz up, see the coarser mesh: {before}", results::ghz(old.band.0)));
             }
             r.check = Some(results::Check::new(&old, &r, before));
         }
@@ -497,40 +618,33 @@ fn signoff(v: &Value, a: &SimArgs, left: f64, stop: Stop) -> Result<Run, String>
         Some(c) if !c.settled() && !why.is_empty() => r.notes.push(format!("not converged, and {why}")),
         _ => {}
     }
-    // Short of time is no lasting answer: the next call goes on from the meshes stored.
-    let key = if why == TIME { result_key(v, band, Fidelity::Signoff, Some(0.0)) } else { key };
+    // Short of time or memory is no lasting answer: the next call goes on from the meshes stored.
+    let key = if why == TIME || why == size { result_key(v, band, Fidelity::Signoff, Some(0.0)) } else { key };
     store::put_as(key.clone(), &serde_json::to_value(&r).unwrap());
     Ok(Run::Done { r, key, cached: false })
 }
 
-/// GB of memory a solve takes: 32 bytes per unknown squared.
-fn gigabytes(unknowns: usize) -> f64 {
-    32e-9 * (unknowns as f64).powi(2)
+/// How many simulations of `size` unknowns and GB go side by side in `gb` of memory.
+fn abreast(size: (usize, f64), gb: f64) -> usize {
+    if size.0 < SMALL { ((gb / size.1) as usize).max(1) } else { 1 }
 }
 
-/// GB for a whole simulation, which solves small systems at five frequencies at once.
-fn whole(unknowns: usize) -> f64 {
-    gigabytes(unknowns) * if unknowns < crate::sim::AT_ONCE { 5.0 } else { 1.0 }
-}
-
-/// How many simulations of `size` unknowns go side by side in `gb` of memory.
-fn abreast(size: usize, gb: f64) -> usize {
-    if size < SMALL { ((gb / whole(size)) as usize).max(1) } else { 1 }
-}
-
-/// Do this for each, as many side by side as solves of `size` unknowns fit in memory, or one after
-/// another when each keeps the machine busy by itself. Ends at the first error.
-fn each<T: Sync, R: Send>(list: &[T], size: usize, a: &SimArgs, one: impl Fn(&T, &SimArgs) -> Result<R, String> + Sync) -> Result<Vec<R>, String> {
+/// Do this for each, as many side by side as solves of `size` unknowns and GB fit in memory, or one
+/// after another when each keeps the machine busy by itself. Ends at the first error.
+fn each<T: Sync, R: Send>(list: &[T], size: (usize, f64), a: &SimArgs, one: impl Fn(&T, &SimArgs) -> Result<R, String> + Sync) -> Result<Vec<R>, String> {
     let fit = abreast(size, crate::compute::memory().max(crate::compute::ALWAYS));
     let together = SimArgs { together: true, ..a.clone() };
     let mut out = vec![];
     for l in list.chunks(fit) {
         // Other calls may have taken the memory meanwhile.
-        let room = if l.len() > 1 { crate::compute::reserve(whole(size) * l.len() as f64, &|| true).ok() } else { None };
+        let room = if l.len() > 1 { crate::compute::reserve(size.1 * l.len() as f64, &|| true).ok() } else { None };
         out.extend(if room.is_some() { l.par_iter().map(|x| one(x, &together)).collect::<Result<Vec<R>, String>>() } else { l.iter().map(|x| one(x, a)).collect() }?);
     }
     Ok(out)
 }
+
+/// Errors of S from ports that radiate are worth a warning from here.
+const PORT: f64 = 0.015;
 
 /// Simulate one version of a design, or fetch it if this was done before.
 fn one(v: &Value, a: &SimArgs, detail: Option<f64>, left: f64, stop: Stop) -> Result<Run, String> {
@@ -543,26 +657,33 @@ fn one(v: &Value, a: &SimArgs, detail: Option<f64>, left: f64, stop: Stop) -> Re
     let fidelity = a.fidelity.unwrap_or(Fidelity::Design);
     let key = result_key(v, band, fidelity, detail);
     // Handles are short, so make sure this is the same question.
-    let same = |r: &Results| r.design == store::id('d', v) && r.asked == band && r.whole();
-    if let Some(r) = store::get(&key).and_then(results::from_value).ok().filter(same) {
-        return Ok(if a.dry_run { Run::Dry(format!("valid, already simulated as {key}")) } else { Run::Done { r, key, cached: true } });
+    let same = |r: &Results| r.design == store::name('d', v) && r.asked == band && r.whole();
+    if let Some(r) = store::get(&key).and_then(results::from_value).ok().filter(|r| same(r) && !(a.dry_run && detail.is_some())) {
+        return Ok(if a.dry_run { Run::Dry(known(&r, &key)) } else { Run::Done { r, key, cached: true } });
     }
     let t = std::time::Instant::now();
     let ports: Vec<(u32, f64)> = d.ports.iter().map(|p| (p.id, p.z0)).collect();
     let size = std::cell::Cell::new(None);
+    let limits = std::cell::Cell::new((0.0, 0.0));
     let room = std::cell::Cell::new(None);
     let end = t + std::time::Duration::from_secs_f64(left.clamp(0.0, 1e6));
     let _until = crate::compute::until(Some(end));
     let across = d.shapes.iter().filter(|s| !s.cut).flat_map(|s| s.outline.polygon()).fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, p| [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])]);
     let across = (across[2] - across[0]).max(across[3] - across[1]);
     let _rest = crate::gpu::Rest;
+    let low = |floor: f64| format!("results start at {} GHz, the lowest this layout can be simulated at", num(floor / 1e9));
+    let thick = |port: f64| format!("{} radiate, and shift S by up to about {port:.2} at {} GHz", results::THICK, num(band.1 / 1e9));
     let m = Model::with(d, band, fidelity, detail.unwrap_or(1.0), stop, &|s| {
-        size.set(Some((s.unknowns, s.simple, s.dropped, s.rough, s.seconds, s.memory)));
+        if s.floor > band.1 {
+            return Err(format!("this layout cannot be simulated below {} GHz; its details are too small for such long waves", num(s.floor / 1e9)));
+        }
+        limits.set((s.floor, s.port));
+        size.set(Some((s.unknowns, s.simple, s.dropped, s.rough, s.seconds.max(size.get().map_or(0.0, |o: (_, _, _, _, f64, _)| o.4)), s.peak)));
         let needs = s.memory;
         let now = left - t.elapsed().as_secs_f64();
-        let small = |has: f64| Err(format!("too large for the memory free now: {} unknowns need {needs:.1} GB, and {has:.1} GB may be used. Close other programs or wait for other simulations, {}or leave out copper far from the ports", s.unknowns, if fidelity == Fidelity::Sketch { "" } else { "use fidelity \"sketch\", " }));
+        let small = |has: f64| Err(format!("too large for the memory free now: {} unknowns need {needs:.1} GB, and {has:.1} GB may be used. {}, {}or leave out copper far from the ports", s.unknowns, if crate::compute::capped() { "Raise YAEMS_MEMORY, which sets this limit" } else { "Close other programs or wait for other simulations" }, if fidelity == Fidelity::Sketch { "" } else { "use fidelity \"sketch\", " }));
         if a.dry_run {
-            Err(String::new())
+            if s.more { Ok(()) } else { Err(String::new()) }
         } else if s.seconds > now {
             Err(format!("needs about {} s ({} unknowns), over max_s ({} s left). Raise max_s, {}lower to_ghz", num(s.seconds.max(0.1).ceil()), s.unknowns, num((now.max(0.0) * 10.0).round() / 10.0), if fidelity == Fidelity::Sketch { "or " } else { "use fidelity \"sketch\", or " }))
         } else if a.together {
@@ -570,9 +691,12 @@ fn one(v: &Value, a: &SimArgs, detail: Option<f64>, left: f64, stop: Stop) -> Re
             let has = crate::compute::memory();
             if needs > crate::compute::ALWAYS && needs > has { small(has) } else { Ok(()) }
         } else {
+            // Each step in place of the one before it.
+            drop(room.take());
             match crate::compute::reserve(needs, &|| stop() || t.elapsed().as_secs_f64() > left) {
                 Ok(r) => { room.set(Some(r)); Ok(()) }
-                Err(has) => small(has),
+                Err(Some(has)) => small(has),
+                Err(None) => Err(format!("{BUSY} until max_s ran out: this needs {needs:.1} GB beside other simulations. Raise max_s, or wait for them to finish")),
             }
         }
     });
@@ -587,27 +711,32 @@ fn one(v: &Value, a: &SimArgs, detail: Option<f64>, left: f64, stop: Stop) -> Re
             notes.push(format!("{rough} vias end on a plane just behind another they pass; the clearance hole there is only modelled roughly"));
         }
         if a.dry_run {
+            let (floor, port) = limits.get();
+            if floor > band.0 {
+                notes.push(low(floor));
+            }
+            if port > PORT {
+                notes.push(thick(port));
+            }
             notes.iter_mut().for_each(|n| n.insert_str(0, "\nwarning: "));
             // A finer mesh always follows at signoff, of about 1.6 times the size.
             let more = if fidelity == Fidelity::Signoff { " and up, as signoff repeats it on finer meshes until S settles" } else { "" };
             let n = crate::compute::threads();
-            let with = format!("{n} thread{}{}, up to {} GB of memory", if n == 1 { "" } else { "s" }, if crate::gpu::device_for(unknowns).is_some() { " and the GPU" } else { "" }, num(memory.max(0.01)));
+            let with = format!("{n} thread{}{}, up to {} GB of memory", if n == 1 { "" } else { "s" }, if crate::gpu::device_for(unknowns).is_some() { " and the GPU" } else { "" }, about(memory.max(0.01)));
             let has = crate::compute::memory();
             if memory > crate::compute::ALWAYS && memory > has {
-                notes.push(format!("\nwarning: only {has:.1} GB of memory may be used now, so this would be refused"));
+                notes.push(format!("\nwarning: only {has:.1} GB of memory may be used now{}, so this would be refused", if crate::compute::capped() { ", as YAEMS_MEMORY says" } else { "" }));
             }
-            return Ok(Run::Dry(format!("valid: {unknowns} unknowns, about {} s{more}, with {with}{}", num(if fidelity == Fidelity::Signoff { 3.5 * seconds } else { seconds }.max(0.1)), notes.concat())));
+            return Ok(Run::Dry(format!("valid: {unknowns} unknowns, about {} s{more}, with {with}{}", about(if fidelity == Fidelity::Signoff { 3.5 * seconds } else { seconds }.max(0.1)), notes.concat())));
         }
     }
+    let gb = size.get().map_or(0.0, |s| s.5);
     let m = m.map_err(|e| if across < 0.5 && !e.is_empty() { format!("{e}. All copper lies within {} mm: lengths are in mm unless units says otherwise", num(across)) } else { e })?;
     let asked = band;
     let mut band = band;
     if m.floor > band.0 {
-        if m.floor > band.1 {
-            return Err(format!("this layout cannot be simulated below {} GHz; its details are too small for such long waves", num(m.floor / 1e9)));
-        }
         band.0 = m.floor;
-        notes.push(format!("results start at {} GHz, the lowest this layout can be simulated at", num(m.floor / 1e9)));
+        notes.push(low(m.floor));
     }
     let s = m.sweep_until(band, stop, Some(end));
     let s = s?;
@@ -620,14 +749,14 @@ fn one(v: &Value, a: &SimArgs, detail: Option<f64>, left: f64, stop: Stop) -> Re
     }
     let seconds = t.elapsed().as_secs_f64();
     let port = m.port_error(band.1);
-    let mut r = Results { design: store::id('d', v), fidelity: serde_json::to_value(fidelity).unwrap().as_str().unwrap().into(), band, asked, ports, fit: s.fit, samples: s.samples, err: s.err, cut, unknowns: m.unknowns, line: Some(m.largest).filter(|l| *l > m.unknowns), seconds, notes, traces: m.traces, power: s.far.power.clone(), fields: None, shut: m.shut, cells: m.cells, check: None, loaded: Default::default() };
+    let mut r = Results { design: store::name('d', v), fidelity: serde_json::to_value(fidelity).unwrap().as_str().unwrap().into(), band, asked, ports, fit: s.fit, samples: s.samples, err: s.err, cut, unknowns: m.unknowns, line: Some(m.largest).filter(|l| *l > m.unknowns), gb, seconds, notes, traces: m.traces, power: s.far.power.clone(), fields: None, shut: m.shut, cells: m.cells, check: None, loaded: Default::default() };
     r.fields = antenna::Pattern::new(&s.far, |p| r.radiates(p)).map(|p| store::put_as(key.replacen('r', "f", 1), &serde_json::to_value(p).unwrap()));
     if let Some((id, f, share)) = r.excess() {
         r.notes.push(format!("port {id} gives off {:.0}% of the power it takes in at {} GHz; do not trust its efficiency and gain", 100.0 * share, num(f / 1e9)));
     }
     let g = r.gain();
-    if port > 0.015 && g < 1.005 + port {
-        r.notes.push(format!("{THICK} radiate: S is good to about {port:.2} at {} GHz", num(band.1 / 1e9)));
+    if port > PORT && g < 1.005 + port {
+        r.notes.push(thick(port));
     }
     if g > 1.005 + port {
         r.notes.push(format!("result creates power (largest gain {g:.3}); do not trust it"));
@@ -637,29 +766,15 @@ fn one(v: &Value, a: &SimArgs, detail: Option<f64>, left: f64, stop: Stop) -> Re
     Ok(Run::Done { r, key, cached: false })
 }
 
-/// How the warning on ports that radiate begins.
-const THICK: &str = "ports on a layer this thick";
-
 fn simulate(args: &Value, stop: Stop) -> ToolResult {
     let a: SimArgs = args::read(args)?;
     crate::compute::within(a.threads, a.gpu, || simulate_with(a, stop))?
 }
 
 fn simulate_with(mut a: SimArgs, stop: Stop) -> ToolResult {
-    let mut l = Loaded::new(&a.design)?;
-    if let Some(g) = a.goals.take() {
-        l.goals = g;
-    }
-    if let Some(p) = a.pairs.take() {
-        l.pairs = p;
-    }
-    l.check_goals()?;
-    l.settle_band(a.from_ghz, a.to_ghz);
+    let (l, vary) = ready(&mut a)?;
+    l.has_ports()?;
     let max_s = a.max_s.unwrap_or(120.0);
-    let vary = a.vary_fab.take().map_or(Ok(None), |v| fab::Fab::read(&v))?;
-    if vary.is_some() && l.goals.is_empty() {
-        return Err("vary_fab needs goals to check, such as [{\"s\": \"S11\", \"from_ghz\": 2.4, \"to_ghz\": 2.5, \"max_db\": -10}]".into());
-    }
     let t = std::time::Instant::now();
     match a.set.take() {
         Some(Set::Many(v)) if v.len() != 1 => {
@@ -681,13 +796,18 @@ fn simulate_with(mut a: SimArgs, stop: Stop) -> ToolResult {
             let params = if now.json.get("params").is_some() { format!("\n{}", now.params()) } else { String::new() };
             match run(&v, &a, max_s, stop).map_err(|e| format!("design {id}: {e}"))? {
                 Run::Dry(s) => {
-                    let more = if vary.is_none() { "" } else if a.fidelity == Some(Fidelity::Signoff) { "\nvary_fab adds up to 7 solves at design level and mostly 1 to 6 at signoff, each about as long as this one" } else { "\nvary_fab adds up to 9 solves, each about as long" };
-                    Ok(format!("design {id}: {s}{params}{more}"))
+                    let more = if vary.is_none() { "" } else if a.fidelity == Some(Fidelity::Signoff) { "\nvary_fab adds up to 15 solves at design level and mostly 1 to 8 at signoff, each about as long as this one" } else { "\nvary_fab adds up to 14 solves, each about as long" };
+                    Ok(format!("design {id}: {s}{}{params}{more}", beyond(&l, &a)?))
                 }
                 Run::Done { r, key, cached } => {
                     let mut out = full_report(&l, &r, &key, &id, cached, &params)?;
                     if let Some(f) = vary {
-                        out += &fab::check(&l, &v, &r, &f, &a, max_s - t.elapsed().as_secs_f64(), stop)?;
+                        match fab::check(&l, &v, &r, &f, &a, max_s - t.elapsed().as_secs_f64(), stop) {
+                            Ok(s) => out += &s,
+                            Err(e) if stop() => return Err(e),
+                            // The board as drawn was solved all the same.
+                            Err(e) => write!(out, "\nfactory variation NOT CHECKED: {e}").unwrap(),
+                        }
                     } else if passes_signoff(&l, &r) {
                         write!(out, "\n{}", fab::UNCHECKED).unwrap();
                     }
@@ -703,51 +823,62 @@ fn passes_signoff(l: &Loaded, r: &Results) -> bool {
     r.fidelity == "signoff" && !l.goals.is_empty() && l.goals.iter().all(|g| r.margin(g, &l.pairs).is_ok_and(|m| m.0 >= 0.0))
 }
 
+fn outside(g: &Goal) -> String {
+    let f = |f: Option<f64>| f.map_or(String::new(), results::six);
+    format!("{} {}-{} GHz: not checked, outside the simulated band; widen that with from_ghz and to_ghz", g.s, f(g.from_ghz), f(g.to_ghz))
+}
+
 fn full_report(l: &Loaded, r: &Results, key: &str, id: &str, cached: bool, params: &str) -> ToolResult {
     r.check_pairs(&l.pairs)?;
-    let mut out = format!("result {key}, design {id} | {} to {} GHz, {}, ", num(r.band.0 / 1e9), num(r.band.1 / 1e9), r.fidelity);
+    let mut out = format!("result {key}, design {id} | {} to {} GHz, {}, ", results::ghz(r.band.0), results::ghz(r.band.1), r.fidelity);
     if cached {
         out += "cached";
     } else {
         write!(out, "{} unknowns, {} points, {} s", r.unknowns, r.samples.len(), num(r.seconds)).unwrap();
     }
     out += params;
-    if let Some(c) = &r.check {
-        write!(out, "\n{}: from {} to {} unknowns S moved by up to {} at {} GHz", if c.settled() { "converged" } else { "NOT converged" }, c.unknowns, r.unknowns, format_args!("{:.1$}", c.moved, if c.moved < 0.01 { 4 } else { 3 }), num(c.at / 1e9)).unwrap();
-        if c.rest < 0.6 * c.moved {
-            write!(out, ", mostly a shift of {:+.2}% in frequency", 100.0 * c.shift).unwrap();
-        }
-        // The ports may do more to S than the mesh.
-        let ports = r.notes.iter().any(|n| n.starts_with(THICK) || n.starts_with("result creates power"));
-        write!(out, ". {} good to about {:.2$}", if ports { "The ports are worse than the mesh, see the warning; by the mesh alone S would be" } else { "S is" }, c.error(), if c.error() < 0.1 { 3 } else { 2 }).unwrap();
-        if c.steep.0 > 0.5 * c.error() {
-            write!(out, ", mostly as 0.1% in frequency makes {:.3} at {} GHz", c.steep.0, num(c.steep.1 / 1e9)).unwrap();
-        }
+    if let Some(c) = r.convergence() {
+        write!(out, "\n{c}").unwrap();
     }
     if !r.traces.is_empty() {
-        let list: Vec<String> = r.traces.iter().map(|(id, w, z)| format!("port {id} {z:.1} ohm (w {} mm)", num(*w))).collect();
+        let unit = design::Unit::of(design::scale_of(&l.json)?);
+        let list: Vec<String> = r.traces.iter().map(|(id, w, z)| format!("port {id} {z:.1} ohm (w {})", unit.fine(*w))).collect();
         write!(out, "\ntrace impedance: {}", list.join(", ")).unwrap();
     }
     if !l.goals.is_empty() {
-        let mut good = 0;
+        let (mut good, mut close, mut near) = (0, 0, 0);
         let mut lines = String::new();
         let (seen, unseen): (Vec<&Goal>, Vec<&Goal>) = l.goals.iter().partition(|g| r.covers(g));
         for g in &seen {
             match r.goal(g, &l.pairs) {
-                Ok((line, ok)) => {
-                    good += usize::from(ok);
+                Ok((line, is, by_less)) => {
+                    good += usize::from(is == Verdict::Pass);
+                    close += usize::from(is == Verdict::Close);
+                    near += usize::from(is == Verdict::Pass && by_less);
                     write!(lines, "\n{line}").unwrap();
                 }
                 Err(e) => write!(lines, "\nERROR {e}").unwrap(),
             }
         }
         for g in &unseen {
-            write!(lines, "\n{} {}-{} GHz: not checked, outside the simulated band", g.s, g.from_ghz.map_or(String::new(), num), g.to_ghz.map_or(String::new(), num)).unwrap();
+            write!(lines, "\n{}", outside(g)).unwrap();
         }
         if seen.is_empty() {
             write!(out, "\ngoals: none checked{lines}").unwrap();
         } else {
-            let rest = if unseen.is_empty() { String::new() } else { format!(", {} not checked", unseen.len()) };
+            let mut rest = String::new();
+            for (n, what) in [(close, "too close to call"), (unseen.len(), "not checked")] {
+                if n > 0 {
+                    write!(rest, ", {n} {what}").unwrap();
+                }
+            }
+            if r.doubt(&l.goals) {
+                rest += ", but do not trust that: see the warnings";
+            } else if near > 0 {
+                write!(rest, ", {near} of these by less than this mesh may be off: confirm with fidelity {}", if r.fidelity == "sketch" { "design" } else { "signoff" }).unwrap();
+            } else if good > 0 && r.band.0 == r.band.1 && r.fidelity != "signoff" {
+                rest += "; one frequency does not show how steep S is there, which decides how far this mesh may be off: sweep a little around it";
+            }
             write!(out, "\ngoals: {good}/{} pass{rest}{lines}", l.goals.len()).unwrap();
         }
         if good < seen.len() && !params.is_empty() {
@@ -787,11 +918,16 @@ fn variants(l: &Loaded, a: &SimArgs, sets: &[Map<String, Value>], max_s: f64, st
         }).collect();
         write!(out, "\ngoals: {}; shown is the worst value in the band and its frequency", list.join(", ")).unwrap();
     }
+    if a.fidelity == Some(Fidelity::Signoff) && !a.dry_run {
+        out += "\nsignoff on one mesh each, so whether it converges is not checked: simulate the one you choose by itself";
+    }
     let t = std::time::Instant::now();
-    let size = std::sync::atomic::AtomicUsize::new(usize::MAX);
+    let size = std::sync::Mutex::new((usize::MAX, 0.0));
     // Versions by their result, which rounding may change a little from one time to the next.
     type Same = (usize, crate::sim::Rational, std::collections::BTreeMap<String, String>);
     let same = std::sync::Mutex::new(Vec::<Same>::new());
+    // What each version warns of.
+    let notes = std::sync::Mutex::new(Vec::<(String, Vec<String>)>::new());
     let one = |s: &Map<String, Value>, a: &SimArgs| {
         let what: Vec<String> = s.iter().map(|(k, v)| format!("{k}={}", v.as_f64().map_or_else(|| v.as_str().unwrap_or("?").into(), num))).collect();
         let line = l.set(s).and_then(|v| {
@@ -799,7 +935,7 @@ fn variants(l: &Loaded, a: &SimArgs, sets: &[Map<String, Value>], max_s: f64, st
             Ok(match run(&v, a, max_s - t.elapsed().as_secs_f64(), stop)? {
                 Run::Dry(s) => format!(" {id}: {s}"),
                 Run::Done { r, key, .. } => {
-                    size.store(r.size(), std::sync::atomic::Ordering::Relaxed);
+                    *size.lock().unwrap() = r.size();
                     r.check_pairs(&l.pairs)?;
                     let mut line = format!(" {id} {key}:");
                     let (mut good, mut list) = (0, vec![]);
@@ -809,14 +945,29 @@ fn variants(l: &Loaded, a: &SimArgs, sets: &[Map<String, Value>], max_s: f64, st
                             continue;
                         }
                         let (margin, v, f) = r.margin(g, &l.pairs)?;
-                        good += usize::from(margin >= 0.0);
-                        let word = if margin >= 0.0 { "ok" } else { "FAIL" };
+                        let is = Worst::new(&r, g, &l.pairs)?;
+                        good += usize::from(is.verdict() == Verdict::Pass);
+                        let word = match is.verdict() {
+                            Verdict::Pass if is.near() => "ok, but close",
+                            Verdict::Pass => "ok",
+                            Verdict::Close => "too close to call",
+                            Verdict::Fail => "FAIL",
+                        };
                         list.push(if margin.is_finite() { format!("{name} {v:.1} at {} {word}", num(f / 1e9)) } else { format!("{name} nothing radiated {word}") });
                     }
                     if !l.goals.is_empty() {
-                        write!(line, " {good}/{} pass: {};", l.goals.len(), list.join(", ")).unwrap();
+                        write!(line, " {good}/{} pass{}: {};", l.goals.len(), if r.doubt(&l.goals) { ", but do not trust that" } else { "" }, list.join(", ")).unwrap();
                     }
                     let what = s.iter().map(|(k, v)| format!("{k}={}", v.as_f64().map_or_else(|| v.as_str().unwrap_or("?").into(), num))).collect::<Vec<_>>().join(" ");
+                    {
+                        let mut notes = notes.lock().unwrap();
+                        for n in &r.notes {
+                            match notes.iter_mut().find(|x| x.0 == *n) {
+                                Some(x) => x.1.push(what.clone()),
+                                None => notes.push((n.clone(), vec![what.clone()])),
+                            }
+                        }
+                    }
                     let mut same = same.lock().unwrap();
                     let at = same.iter().position(|s| s.0 == r.unknowns && s.1.agrees(&r.fit)).unwrap_or_else(|| {
                         same.push((r.unknowns, r.fit.clone(), Default::default()));
@@ -847,20 +998,29 @@ fn variants(l: &Loaded, a: &SimArgs, sets: &[Map<String, Value>], max_s: f64, st
         format!("\n{}{}", what.join(" "), line.unwrap_or_else(|e| format!(" FAILED: {e}")))
     };
     // The first shows how large they are.
-    out += &one(&sets[0], a);
+    let first = one(&sets[0], a);
+    out += &first;
     let rest = &sets[1..];
-    let size = size.load(std::sync::atomic::Ordering::Relaxed);
+    let size = *size.lock().unwrap();
     let lines = each(rest, size, a, |s, a| if stop() { Err("cancelled".into()) } else { Ok(one(s, a)) })?;
     if stop() {
         return Err("cancelled".into());
     }
     out += &lines.concat();
+    let failed = std::iter::once(&first).chain(&lines).filter(|l| l.contains(" FAILED: ")).count();
+    let mut notes = notes.into_inner().unwrap();
+    notes.sort();
+    for (n, mut who) in notes {
+        // The versions run side by side, in no fixed order.
+        who.sort();
+        write!(out, "\nwarning{}: {n}", if who.len() == sets.len() { String::new() } else { format!(" ({})", who.join(" | ")) }).unwrap();
+    }
     let mut twins: Vec<String> = same.into_inner().unwrap().iter().filter(|s| s.2.len() > 1).map(|s| s.2.values().map(String::as_str).collect::<Vec<_>>().join(" | ")).collect();
     twins.sort_unstable();
     for v in twins {
-        write!(out, "\nwarning: exactly the same copper: {v}. What differs has no effect, as when a shape lies on copper already there: cut that away first").unwrap();
+        write!(out, "\nwarning: the same result: {v}. What differs has no effect here, as when a shape lies on copper already there (cut that away first), or is left out").unwrap();
     }
-    Ok(out)
+    if failed == sets.len() { Err(out) } else { Ok(out) }
 }
 
 #[derive(Deserialize)]
@@ -877,6 +1037,13 @@ struct OptimizeArgs {
     threads: Option<usize>,
     #[serde(default = "yes")]
     gpu: bool,
+}
+
+impl OptimizeArgs {
+    /// How each version is solved.
+    fn solve(&self, design: Value) -> SimArgs {
+        SimArgs { design, set: None, from_ghz: self.from_ghz, to_ghz: self.to_ghz, fidelity: self.fidelity, goals: None, pairs: None, dry_run: false, max_s: None, threads: None, gpu: true, vary_fab: None, once: true, together: false }
+    }
 }
 
 /// A param to vary: its name, starting value and bounds.
@@ -947,6 +1114,7 @@ fn optimize(args: &Value, stop: Stop) -> ToolResult {
 
 fn optimize_with(a: OptimizeArgs, stop: Stop) -> ToolResult {
     let t = std::time::Instant::now();
+    let sim = a.solve(Value::Null);
     let mut l = Loaded::new(&a.design)?;
     if let Some(g) = a.goals {
         l.goals = g;
@@ -958,13 +1126,13 @@ fn optimize_with(a: OptimizeArgs, stop: Stop) -> ToolResult {
         return Err("optimize needs goals to work towards, such as [{\"s\": \"S11\", \"from_ghz\": 2.4, \"to_ghz\": 2.5, \"max_db\": -10}]".into());
     }
     l.check_goals()?;
+    l.has_ports()?;
     l.settle_band(a.from_ghz, a.to_ghz);
     let knobs = Knob::all(&a.vary, &l)?;
-    let sim = SimArgs { design: Value::Null, set: None, from_ghz: a.from_ghz, to_ghz: a.to_ghz, fidelity: a.fidelity, goals: None, pairs: None, dry_run: false, max_s: None, threads: None, gpu: true, vary_fab: None, once: true, together: false };
     let band = band_of(Design::parse(&l.json)?.sweep, &sim)?;
     let band = (band.0 / 1e9, band.1 / 1e9);
     if let Some(g) = l.goals.iter().find(|g| g.from_ghz.is_some_and(|f| f < band.0 * (1.0 - 1e-9) || f > band.1 * (1.0 + 1e-9)) || g.to_ghz.is_some_and(|f| f > band.1 * (1.0 + 1e-9) || f < band.0 * (1.0 - 1e-9))) {
-        return Err(format!("goal {} reaches outside the band, {} to {} GHz. Widen from_ghz and to_ghz or the sweep, or send goals without it", g.s, num(band.0), num(band.1)));
+        return Err(format!("goal {} reaches outside the band, {} to {} GHz. Widen from_ghz and to_ghz or the sweep, or send goals without it", g.s, results::six(band.0), results::six(band.1)));
     }
     let n = knobs.len();
     let max_s = a.max_s.unwrap_or(120.0);
@@ -984,13 +1152,20 @@ fn optimize_with(a: OptimizeArgs, stop: Stop) -> ToolResult {
     start.check_pairs(&l.pairs)?;
     let mut search = Search::new(&start, &l.goals, &l.pairs)?;
     let (once, size) = (start.seconds, start.size());
-    let big = size >= SMALL || whole(size) * n as f64 > crate::compute::memory().max(crate::compute::ALWAYS);
+    let big = size.0 >= SMALL || size.1 * n as f64 > crate::compute::memory().max(crate::compute::ALWAYS);
+    // Working on the worst miss may lose goals that were met. Without a full solution, the point
+    // that meets most is worth more.
+    let met = |r: &Results| l.goals.iter().filter(|g| r.margin(g, &l.pairs).is_ok_and(|m| m.0 >= 0.0)).count();
+    let first = (met(&start), search.merit(&start));
     let mut best = search.point(vec![0.0; n], start);
     let bounds: Vec<(f64, f64)> = knobs.iter().map(|k| (k.change(k.bounds.0), k.change(k.bounds.1))).collect();
     let mut why = String::new();
+    const SHORT: &str = "stopped by max_s; raise it, or send the design handle below to go on from here";
     // Nudge each param, whichever way there is room and the layout stays valid.
     let nudge = |from: &[f64], by: f64, i: usize, sim: &SimArgs| {
         let mut e = "its bounds leave no room".into();
+        // Narrow bounds are no reason to give up.
+        let by = by.min(0.7 * (bounds[i].1 - from[i]).max(from[i] - bounds[i].0));
         for by in [by, -by] {
             let mut at = from.to_vec();
             at[i] = (from[i] + by).clamp(bounds[i].0, bounds[i].1);
@@ -1012,22 +1187,21 @@ fn optimize_with(a: OptimizeArgs, stop: Stop) -> ToolResult {
         learned?.iter().for_each(|(step, r)| search.learn(best, r, *step));
         Ok(())
     };
+    let late = |e: String| if stop() { Err(e) } else if e.contains("over max_s") || e.contains(BUSY) { Ok(SHORT.into()) } else { Ok(e) };
     // Large boards settle for less. By size and not by the clock, so that a slow or busy computer
     // ends with the same design.
-    let enough = if size < SMALL { 3.0 } else { 0.5 };
+    let enough = if size.0 < SMALL { 3.0 } else { 0.5 };
     let round = if once > 3.0 { once * n as f64 } else { 2.0 * once };
     let start = search.worst(&best);
     if start < enough {
         if round > left() {
             why = format!("{n} params need about {:.0} s to learn from; raise max_s, vary fewer or use fidelity \"sketch\"", round);
-        } else {
-            learn(&mut search, &best, 0.02)?;
+        } else if let Err(e) = learn(&mut search, &best, 0.02) {
+            // What was found so far is worth reporting.
+            why = late(e)?;
         }
     }
     let (mut reach, mut stuck, mut fresh) = (0.1, 0, true);
-    // Working on the worst miss may lose goals that were met. Without a full solution, the point
-    // that meets most is worth more.
-    let met = |r: &Results| l.goals.iter().filter(|g| r.margin(g, &l.pairs).is_ok_and(|m| m.0 >= 0.0)).count();
     let mut most = (met(&best.r), best.at.clone());
     while why.is_empty() && search.worst(&best) < enough {
         if stop() {
@@ -1038,21 +1212,32 @@ fn optimize_with(a: OptimizeArgs, stop: Stop) -> ToolResult {
         let (worst, more) = (search.worst(&best), expect - best.score);
         // Hardly anything to win, as far as the model knows.
         if worst >= 0.0 && more < 0.2 || more < 0.05 || at == best.at || stuck >= 3 {
-            if fresh || worst >= 0.0 && big || left() < 2.0 * round {
+            if fresh || worst >= 0.0 && big {
                 break;
             }
-            learn(&mut search, &best, 0.01)?;
+            if left() < 2.0 * round {
+                why = SHORT.into();
+                break;
+            }
+            if let Err(e) = learn(&mut search, &best, 0.01) {
+                why = late(e)?;
+                break;
+            }
             (reach, stuck, fresh) = (0.05, 0, true);
             continue;
         }
         if left() < 1.3 * once {
-            why = "stopped by max_s; send the design handle below to go on from here".into();
+            why = SHORT.into();
             break;
         }
         let r = match go(&at) {
             Ok(r) => r,
             // Such as copper that now touches: stay closer.
             Err(e) if stop() => return Err(e),
+            Err(e) if e.contains("over max_s") || e.contains(BUSY) => {
+                why = SHORT.into();
+                break;
+            }
             Err(_) => {
                 reach *= 0.4;
                 stuck += 1;
@@ -1061,6 +1246,7 @@ fn optimize_with(a: OptimizeArgs, stop: Stop) -> ToolResult {
         };
         search.correct(&best, &at, &r);
         let new = search.point(at, r);
+        search.renew(&mut best);
         let now = met(&new.r);
         if now > most.0 || now == most.0 && new.score > best.score {
             most = (now, new.at.clone());
@@ -1074,7 +1260,10 @@ fn optimize_with(a: OptimizeArgs, stop: Stop) -> ToolResult {
         }
         // Small boards are nudged side by side, so learning afresh costs the time of one run.
         if won < 0.2 * more && !fresh && !big && left() > 2.0 * round {
-            learn(&mut search, &best, 0.01)?;
+            if let Err(e) = learn(&mut search, &best, 0.01) {
+                why = late(e)?;
+                break;
+            }
             (reach, stuck, fresh) = (reach.clamp(0.03, 0.1), 0, true);
         }
     }
@@ -1083,25 +1272,30 @@ fn optimize_with(a: OptimizeArgs, stop: Stop) -> ToolResult {
         let r = go(&most.1)?;
         best = search.point(most.1, r);
     }
+    if best.at.iter().any(|d| *d != 0.0) && (met(&best.r), search.merit(&best.r)) < first {
+        let r = go(&vec![0.0; n])?;
+        best = search.point(vec![0.0; n], r);
+    }
     let short = l.goals.iter().filter_map(|g| Some((-best.r.margin(g, &l.pairs).ok()?.0, g))).filter(|x| x.0 > if x.1.min_pct.is_some() { 10.0 } else { 5.0 }).max_by(|a, b| a.0.total_cmp(&b.0));
     let changed: Vec<String> = knobs.iter().zip(&best.at).filter(|(k, d)| **d != 0.0 || k.from != k.was).map(|(k, d)| format!("{} {} -> {}", k.name, num(k.was), num(k.value(*d)))).collect();
-    let mut out = format!("{} after {} simulations, {} s", if !changed.is_empty() { changed.join(", ") } else if start >= enough { "goals already met with room to spare; nothing changed".into() } else { "nothing better found".into() }, runs.load(std::sync::atomic::Ordering::Relaxed), num(t.elapsed().as_secs_f64()));
+    // The search does not look past the end of the sweep, where a goal may reach.
+    let sure = l.goals.iter().all(|g| Worst::new(&best.r, g, &l.pairs).is_ok_and(|w| !w.near()));
+    let mut out = format!("{} after {} simulations, {} s", if !changed.is_empty() { changed.join(", ") } else if start >= enough { format!("goals already met{}; nothing changed", if sure { " with room to spare" } else { ", but not surely, see below" }) } else { "nothing better found".into() }, runs.load(std::sync::atomic::Ordering::Relaxed), num(t.elapsed().as_secs_f64()));
     let at_edge: Vec<&str> = knobs.iter().zip(&best.at).zip(&bounds).filter(|((_, d), b)| (**d - b.0).min(b.1 - **d) < 2e-3).map(|((k, _), _)| k.name.as_str()).collect();
     if !at_edge.is_empty() && search.worst(&best) < 0.0 {
         write!(out, "\n{} reached its bound; widen it to go further", at_edge.join(", ")).unwrap();
     }
     if !why.is_empty() {
         write!(out, "\n{why}").unwrap();
-    } else if let Some((by, g)) = short {
+    } else if let Some((by, g)) = short.filter(|_| at_edge.is_empty()) {
         write!(out, "\nthe goals are out of reach from here, {} by {by:.0} {}: change the layout itself, or look for a better start with simulate and a list of sets that are far apart", g.s, if g.min_pct.is_some() { "%" } else { "dB" }).unwrap();
     }
     if search.learned() == n {
         let labels = l.labels();
         write!(out, "\nmargin per +1%:").unwrap();
         for (i, k) in knobs.iter().enumerate() {
-            let list: Vec<String> = search.sensitivity(&best, i).iter().zip(&labels).map(|(v, g)| format!("{g} {v:+.2}")).collect();
-            let idle = search.sensitivity(&best, i).iter().all(|v| *v == 0.0);
-            write!(out, "{} {} {}{}", if i == 0 { "" } else { ";" }, k.name, list.join(" "), if idle { " (no effect: nothing in the layout uses it)" } else { "" }).unwrap();
+            let list: Vec<String> = search.sensitivity(&best, i).iter().zip(&labels).map(|((up, down), g)| format!("{g} {up:+.2}{}", down.map_or(String::new(), |d| format!(" ({d:+.2} at -1%)")))).collect();
+            write!(out, "{} {} {}{}", if i == 0 { "" } else { ";" }, k.name, list.join(" "), if search.idle(i) { " (no effect at all: nothing that matters in the layout uses it)" } else { "" }).unwrap();
         }
     }
     let v = build(&best.at)?;
@@ -1109,8 +1303,8 @@ fn optimize_with(a: OptimizeArgs, stop: Stop) -> ToolResult {
     let fidelity = a.fidelity.unwrap_or(Fidelity::Design);
     let key = result_key(&v, best.r.asked, fidelity, (fidelity == Fidelity::Signoff).then_some(1.0));
     write!(out, "\n{}", full_report(&l, &best.r, &key, &id, true, "")?).unwrap();
-    if passes_signoff(&l, &best.r) {
-        write!(out, "\n{}", fab::UNCHECKED).unwrap();
+    if fidelity == Fidelity::Signoff {
+        write!(out, "\nsignoff on one mesh, so whether it converges is not checked: simulate {id} with fidelity signoff for a verdict").unwrap();
     }
     Ok(out)
 }
@@ -1222,10 +1416,21 @@ fn pattern(r: &Results, a: &PatternArgs) -> ToolResult {
     let phi = if a.phi.is_empty() { vec![0.0, 90.0] } else { a.phi.clone() };
     write!(out, "\ngain in dBi; negative theta is the side of phi + 180\n{}", e.cuts(&phi, step, !r.shut[1], scale)).unwrap();
     if let Some(path) = &a.export {
-        std::fs::write(path, e.csv(scale)).map_err(|e| format!("{path}: {e}"))?;
-        write!(out, "\nwrote {path}").unwrap();
+        write!(out, "\n{}", save(path, &e.csv(scale))?).unwrap();
     }
     Ok(out)
+}
+
+/// Write a file that was asked for, and say if there was one already.
+fn save(path: &str, text: &str) -> ToolResult {
+    let p = std::path::Path::new(path);
+    if path.trim().is_empty() || path.ends_with(['/', std::path::MAIN_SEPARATOR]) || p.is_dir() {
+        return Err(format!("export: \"{path}\" is a folder; give the name of a file"));
+    }
+    let word = if p.exists() { "replaced" } else { "wrote" };
+    let path = design::whole(path);
+    std::fs::write(p, text).map_err(|e| format!("cannot write {path}: {e}"))?;
+    Ok(format!("{word} {path}"))
 }
 
 /// Write a design as people do: a line for each layer, shape, via and so on.
@@ -1237,46 +1442,52 @@ fn save_design(v: &Value, path: &str) -> ToolResult {
         Value::Array(a) if a.iter().any(Value::is_object) => format!("  \"{k}\": [\n    {}\n  ]", a.iter().map(Value::to_string).collect::<Vec<_>>().join(",\n    ")),
         x => format!("  \"{k}\": {x}"),
     }).collect();
-    std::fs::write(path, format!("{{\n{}\n}}\n", list.join(",\n"))).map_err(|e| format!("{path}: {e}"))?;
-    Ok(format!("wrote the design to {path}"))
+    Ok(save(path, &format!("{{\n{}\n}}\n", list.join(",\n")))? + " with the design")
 }
 
 fn query(args: &Value) -> ToolResult {
     let a: QueryArgs = args::read(args)?;
     let wanted = a.export.as_ref().filter(|p| p.ends_with(".json"));
+    let more = !a.s.is_empty() || !a.at_ghz.is_empty() || a.format.is_some() || a.from_ghz.is_some() || a.to_ghz.is_some() || a.points.is_some() || !a.goals.is_empty() || a.pattern.is_some();
     if let (Some(path), true) = (wanted, store::is_id(&a.result, 'd')) {
-        return save_design(&store::get(&a.result)?, path);
+        return Ok(save_design(&store::get(&a.result)?, path)? + if more || !a.pairs.is_empty() { "; the rest was ignored, as only a result (r_...) has S" } else { "" });
     }
     if !store::is_id(&a.result, 'r') {
         return Err("result must be a handle (r_...) from simulate; with export to a .json file also a design (d_...)".into());
     }
     let r = results::from_value(store::get(&a.result)?)?;
     if let Some(path) = wanted {
-        let more = !a.s.is_empty() || !a.at_ghz.is_empty() || a.format.is_some() || a.from_ghz.is_some() || a.to_ghz.is_some() || a.points.is_some() || !a.goals.is_empty() || a.pattern.is_some();
         let done = save_design(&store::get(&r.design)?, path)?;
+        // A result knows its design, not what was asked of it.
+        let done = done + "; goals and pairs do not go with a result, so to keep them export the design handle (d_...) from the same answer";
         return Ok(done + if more { "; the rest was ignored, so ask for that in a call without export" } else { "" });
     }
     r.check_pairs(&a.pairs)?;
     let mut out: Vec<String> = vec![];
     if let Some(path) = &a.export {
         let ext = format!(".s{}p", r.ports.len());
-        let path = if path.ends_with(&ext) { path.clone() } else { format!("{path}{ext}") };
+        if path.trim().is_empty() || path.ends_with(['/', std::path::MAIN_SEPARATOR]) {
+            return Err(format!("export: \"{path}\" is a folder; give the name of a file"));
+        }
+        // One for another number of ports would mislead whoever reads it.
+        let name = path.rsplit_once('.').filter(|(_, e)| e.len() > 2 && e.starts_with(['s', 'S']) && e.ends_with(['p', 'P']) && e[1..e.len() - 1].bytes().all(|b| b.is_ascii_digit())).map_or(path.as_str(), |x| x.0);
+        let path = if path.to_lowercase().ends_with(&ext) { path.clone() } else { format!("{name}{ext}") };
+        let band = r.clip(a.from_ghz, a.to_ghz)?;
         let (points, most) = (a.points.unwrap_or(401), 5_000_000 / r.ports.len().pow(2));
         if points > most {
             return Err(format!("a file of {points} points for {} ports would be too large; give points of at most {most}", r.ports.len()));
         }
-        std::fs::write(&path, r.touchstone(points.max(2))).map_err(|e| format!("{path}: {e}"))?;
-        out.push(format!("wrote {path}"));
+        out.push(save(&path, &r.touchstone(points.max(2), band))? + if r.alike() { "" } else { ", all ports referred to 50 ohm, as the format has one impedance for all; S here goes by the z0 of each" });
     }
     for g in &a.goals {
-        out.push(r.goal(g, &a.pairs)?.0);
+        out.push(if r.covers(g) { r.goal(g, &a.pairs)?.0 } else { outside(g) });
     }
     if let Some(p) = &a.pattern {
         out.push(pattern(&r, p)?);
     }
-    let table = !a.s.is_empty() || !a.at_ghz.is_empty() || a.format.is_some() || a.from_ghz.is_some() || a.to_ghz.is_some();
+    let table = !a.s.is_empty() || !a.at_ghz.is_empty() || a.format.is_some() || a.export.is_none() && (a.from_ghz.is_some() || a.to_ghz.is_some());
     if table || out.is_empty() {
-        let traces = if a.s.is_empty() { overview(&r, &a.pairs) } else { a.s.iter().map(|s| r.trace(s, &a.pairs)).collect::<Result<_, _>>()? };
+        let traces = if a.s.is_empty() { overview(&r, if a.format.as_deref() == Some("z") { &[] } else { &a.pairs }) } else { a.s.iter().map(|s| r.trace(s, &a.pairs)).collect::<Result<_, _>>()? };
         let format = a.format.as_deref().unwrap_or("db");
         let traces: Vec<Trace> = if format == "z" && a.s.is_empty() { traces.into_iter().filter(|t| matches!(t, Trace::Single(i, j) if i == j)).collect() } else { traces };
         let n = a.points.unwrap_or(11).clamp(2, 101);
@@ -1300,12 +1511,16 @@ fn query(args: &Value) -> ToolResult {
         }
         out.push(r.table(&traces, &a.pairs, &fs, format)?);
     }
-    out.extend(r.notes.iter().filter(|n| n.contains("do not trust")).map(|n| format!("warning: {n}")));
+    // A verdict or a file stands on all that is known about the result, a table is one of many.
+    let all = !a.goals.is_empty() || a.export.is_some();
+    out.extend(r.convergence().filter(|_| all || r.check.as_ref().is_some_and(|c| !c.settled())));
+    out.extend(r.notes.iter().filter(|n| all || n.contains("do not trust")).map(|n| format!("warning: {n}")));
     Ok(out.join("\n"))
 }
 
 /// Voltage drop. Everything but design and set goes into the design as `dc`, so it stays with the handle.
-fn dc(args: &Value, stop: Stop) -> ToolResult {
+/// The design that `dc` works on, with its other arguments inside, and its goals.
+fn rail(args: &Value) -> Result<(Loaded, Value), String> {
     let mut a = args.as_object().cloned().unwrap_or_default();
     let l = Loaded::new(&a.remove("design").ok_or("missing field `design`")?)?;
     let set = a.remove("set").unwrap_or(json!({}));
@@ -1314,6 +1529,11 @@ fn dc(args: &Value, stop: Stop) -> ToolResult {
         let own = v.as_object_mut().ok_or("a design is a JSON object")?.entry("dc").or_insert(json!({}));
         own.as_object_mut().ok_or("dc in the design must be an object")?.extend(a);
     }
+    Ok((l, v))
+}
+
+fn dc(args: &Value, stop: Stop) -> ToolResult {
+    let (l, v) = rail(args)?;
     let id = l.store(&v);
     if v["dc"].get("terminals").is_none() {
         let params = if v.get("params").is_some() { format!(". {}", Loaded { json: v, goals: vec![], pairs: vec![] }.params()) } else { String::new() };
@@ -1324,6 +1544,12 @@ fn dc(args: &Value, stop: Stop) -> ToolResult {
     let now = Loaded { json: v, goals: vec![], pairs: vec![] };
     let params = if now.json.get("params").is_some() { format!("\n{}", now.params()) } else { String::new() };
     Ok(format!("design {id}, {} s{params}\n{text}", num((t.elapsed().as_secs_f64() * 100.0).ceil() / 100.0)))
+}
+
+/// Two figures, for what is only an estimate.
+fn about(v: f64) -> String {
+    let k = 10f64.powi(v.abs().max(1e-300).log10().floor() as i32 - 1);
+    num((v / k).round() * k)
 }
 
 /// Four significant figures without trailing zeros.
@@ -1350,10 +1576,95 @@ mod tests {
         let goals = json!([{"s":"S21","from_ghz":2,"to_ghz":3,"min_db":-1},{"s":"S21","from_ghz":3.5,"to_ghz":4,"max_db":-20}]);
         let out = call("simulate", &json!({"design": d, "goals": goals, "set": [{"in": 2}, {"in": 3}, {"L": 9}], "fidelity": "sketch"}), &|| false).unwrap().unwrap();
         assert!(out.contains("S21[2-3] >= -1, S21[3.5-4] <= -20") && out.contains("1/2 pass: S21[2-3] -0.1 at 3 ok, S21[3.5-4] -0.1 at 3.5 FAIL"), "{out}");
-        assert!(out.contains("exactly the same copper: in=") && !out.contains("L=9 |"), "{out}");
+        assert!(out.contains("the same result: in=") && !out.contains("L=9 |"), "{out}");
         let id = out.split("L=9 ").nth(1).unwrap().split(' ').next().unwrap().to_owned();
         let out = call("simulate", &json!({"design": id, "from_ghz": 2, "to_ghz": 3, "fidelity": "sketch"}), &|| false).unwrap().unwrap();
         assert!(out.contains("goals: 1/2 pass, 1 not checked") && out.contains("S21 3.5-4 GHz: not checked"), "{out}");
+    }
+
+    /// A coil and a capacitor to ground, so sharp that a sweep from 10 MHz to 10 GHz once passed by.
+    #[test]
+    fn sharp_resonances_are_not_passed_by() {
+        let d = json!({"stackup": [{"copper":"top"},{"er":3.66,"tand":0.0037,"h":0.508},{"copper":"gnd","plane":true}],
+            "copper": [{"layer":"top","net":"A","path":[[0,0],[30,0]],"width":1.07},{"layer":"top","net":"M","rect":[14.7,1.035,15.3,1.6]},{"layer":"top","net":"GND","rect":[14.7,2.1,15.3,2.9]}],
+            "vias": [{"at":[15,2.6],"drill":0.3,"net":"GND"}],
+            "parts": [{"layer":"top","from":[15,0.535],"to":[15,1.035],"l_nh":680,"q":50},{"layer":"top","from":[15,1.6],"to":[15,2.1],"c_pf":2.2}],
+            "ports": [{"id":1,"at":[0,0],"layer":"top","ref":"gnd"},{"id":2,"at":[30,0],"layer":"top","ref":"gnd"}]});
+        let worst = |a: f64, b: f64| {
+            let out = call("simulate", &json!({"design": d, "from_ghz": a, "to_ghz": b, "goals": [{"s":"S21","min_db":-4}], "fidelity": "sketch"}), &|| false).unwrap().unwrap();
+            out.split("FAIL worst ").nth(1).unwrap_or_else(|| panic!("{out}")).split(' ').next().unwrap().parse::<f64>().unwrap()
+        };
+        let (wide, near) = (worst(0.01, 10.0), worst(0.1, 0.15));
+        assert!(near < -9.0 && (wide - near).abs() < 0.2, "{wide} {near}");
+    }
+
+    /// Nothing may be called good that the answer itself says is not known, nor lose its warnings.
+    /// Each limit of a goal has an error of its own, also at the very end of the sweep, and a trap swept
+    /// no higher than it resonates is meshed as finely as one that is.
+    #[test]
+    fn errors_hold_where_little_is_known() {
+        let ask = |tool: &str, a: Value| call(tool, &a, &|| false).unwrap().unwrap();
+        let d = design::read("tests/boards/hairpin/design.json").unwrap();
+        let mut edge = design::read("examples/hairpin.json").unwrap();
+        edge["sweep"] = json!({"from_ghz": 2.4, "to_ghz": 2.4835});
+        let out = ask("simulate", json!({"design": edge, "goals": [{"s":"S21","min_db":-9.9}]}));
+        assert!(out.contains("1 of these by less than this mesh may be off") && out.contains("but this mesh may be off by 3."), "{out}");
+        let out = ask("simulate", json!({"design": d, "from_ghz": 2.4, "to_ghz": 2.4, "goals": [{"s":"S21","min_db":-9.9}]}));
+        assert!(out.contains("one frequency does not show how steep"), "{out}");
+        let off = |goals: Value| { let o = ask("simulate", json!({"design": d, "goals": goals})); o.split(">= -8.4 dB: ").nth(1).unwrap().lines().next().unwrap().to_owned() };
+        let band = |g: Value| { let mut g = g; (g["s"], g["from_ghz"], g["to_ghz"]) = (json!("S21"), json!(2.3), json!(2.4835)); json!([g]) };
+        let alone = off(band(json!({"min_db": -8.4})));
+        assert!(alone == off(band(json!({"min_db": -8.4, "max_db": -1}))), "{alone}");
+        let trap = json!({"stackup": [{"copper": "top"}, {"er": 3.66, "tand": 0.0037, "h": 0.508}, {"copper": "gnd", "plane": true}], "copper": [{"layer": "top", "net": "A", "path": [[0, 0], [10, 0]], "width": 1.07}, {"layer": "top", "net": "A", "rect": [9, -1.2, 10, 1.2]}, {"layer": "top", "net": "B", "rect": [10.6, -1.2, 11.6, 1.2]}, {"layer": "top", "net": "B", "path": [[10.6, 0], [20, 0]], "width": 1.07}], "parts": [{"layer": "top", "from": [10, 0.8], "to": [10.6, 0.8], "l_nh": 2, "q": 80}, {"layer": "top", "from": [10, -0.8], "to": [10.6, -0.8], "c_pf": 10}], "ports": [{"id": 1, "at": [0, 0], "layer": "top", "ref": "gnd"}, {"id": 2, "at": [20, 0], "layer": "top", "ref": "gnd"}], "goals": [{"s": "S21", "from_ghz": 0.865, "to_ghz": 0.885, "max_db": -12}], "sweep": {"from_ghz": 0.5, "to_ghz": 1.5}});
+        let low = ask("simulate", json!({"design": trap}));
+        assert!(low.contains("FAIL worst -2.9"), "{low}");
+        // Of two goals the one out of the band says so, and the other is still checked.
+        let r = low[7..17].to_owned();
+        let out = ask("query", json!({"result": r, "goals": [{"s":"S21","from_ghz":3,"to_ghz":4,"max_db":-3}, {"s":"S21","from_ghz":0.6,"to_ghz":0.7,"min_db":-3}]}));
+        assert!(out.contains("S21 3-4 GHz: not checked") && out.contains("S21 0.6-0.7 GHz >= -3 dB: PASS"), "{out}");
+    }
+
+    #[test]
+    fn goals_have_names_that_tell_them_apart() {
+        let of = |g: Value| Loaded::new(&json!({"goals": g})).unwrap().labels();
+        assert_eq!(of(json!([{"s":"S11","max_db":-10}, {"s":"S21","to_ghz":2,"min_db":-1}, {"s":"S21","from_ghz":4.8,"max_db":-20}, {"s":"S21","from_ghz":3,"to_ghz":4,"max_db":-20}])), ["S11", "S21[to 2]", "S21[from 4.8]", "S21[3-4]"]);
+        assert_eq!(of(json!([{"s":"S21","max_db":-1}, {"s":"S21","min_db":-3.5}])), ["S21<=-1", "S21>=-3.5"]);
+    }
+
+    #[test]
+    fn answers_say_what_they_do_not_know() {
+        let ask = |tool: &str, a: Value| call(tool, &a, &|| false).unwrap().unwrap_or_else(|e| e);
+        let d = design::read("examples/hairpin.json").unwrap();
+        let goal = |min: f64| json!([{"s":"S21","from_ghz":2.4,"to_ghz":2.4835,"min_db":min}]);
+        // On the slope of a filter the mesh matters.
+        let out = ask("simulate", json!({"design": d, "goals": goal(-11.0), "fidelity": "signoff"}));
+        assert!(out.contains("goals: 0/1 pass, 1 too close to call") && out.contains(">= -11 dB: TOO CLOSE TO CALL, worst -") && out.contains(" +-"), "{out}");
+        let r = out.split(' ').nth(1).unwrap().trim_end_matches(',').to_owned();
+        assert!(ask("simulate", json!({"design": d, "goals": goal(-20.0), "fidelity": "signoff"})).contains("goals: 1/1 pass\n"));
+        // The same through a query and in a list.
+        let out = ask("query", json!({"result": r, "goals": goal(-11.0)}));
+        assert!(out.contains("TOO CLOSE") && out.contains("onverged: from "), "{out}");
+        let out = ask("simulate", json!({"design": d, "goals": goal(-8.6), "set": [{"s12": 0.48}, {"s12": 0.47}]}));
+        assert!(out.contains(" ok, but close;"), "{out}");
+        let out = ask("simulate", json!({"design": d, "goals": goal(-20.0), "set": [{"s12": 0.48}, {"s12": 0.47}], "fidelity": "signoff"}));
+        assert!(out.contains("one mesh each"), "{out}");
+        // Not the first mesh alone, which the list stored.
+        let out = ask("simulate", json!({"design": d, "set": {"s12": 0.47}, "fidelity": "signoff", "dry_run": true}));
+        assert!(out.contains("valid: "), "{out}");
+        // A warning of one version, and all of them wrong.
+        let thick = json!({"params": {"L": 20}, "stackup": [{"copper":"top"},{"er":4.3,"tand":0,"h":3.2},{"copper":"gnd","plane":true}], "copper": [{"layer":"top","path":[[0,0],["L",0]],"width":6}],
+            "ports": [{"id":1,"at":[0,0],"layer":"top","ref":"gnd"},{"id":2,"at":["L",0],"layer":"top","ref":"gnd"}], "sweep": {"from_ghz":1,"to_ghz":9.3}});
+        let out = ask("simulate", json!({"design": thick, "goals": [{"s":"S21","min_db":-60}], "set": [{"L": 20}, {"L": 21}], "fidelity": "sketch"}));
+        assert!(out.contains("1/1 pass, but do not trust that") && out.contains("\nwarning (L=20): result creates power"), "{out}");
+        assert!(call("simulate", &json!({"design": thick, "set": [{"L": 0}, {"L": "L-20"}]}), &|| false).unwrap().unwrap_err().contains("L=0 FAILED"));
+        // What only shows when the mesh is made, and goals that cannot be meant.
+        let out = ask("simulate", json!({"design": thick, "from_ghz": 0.001, "to_ghz": 0.002, "set": {"L": 0.05}, "dry_run": true}));
+        assert!(out.contains("cannot be simulated below"), "{out}");
+        for (g, want) in [(json!({"s":"S11","from_ghz":2.4e9,"max_db":-10}), "are in GHz"), (json!({"s":"S11","max_db":-10,"min_db":-5}), "no value is both"), (json!({"s":"Gain1","min_db":3,"toward":[300,0]}), "theta from 0")] {
+            let out = ask("simulate", json!({"design": thick, "goals": [g]}));
+            assert!(out.contains(want), "{out}");
+        }
+        assert!(ask("simulate", json!({"design": thick, "goals": [{"s":"S11","from_ghz":9,"to_ghz":10,"max_db":-1}], "dry_run": true})).contains("would not be checked: S11"));
     }
 
     /// Versions run in groups that fit in memory.
@@ -1361,14 +1672,14 @@ mod tests {
     fn as_many_side_by_side_as_fit() {
         let a: SimArgs = args::read(&json!({"design": 0})).unwrap();
         let list: Vec<usize> = (0..30).collect();
-        let run = |size: usize| each(&list, size, &a, |i, a| Ok((*i, a.together))).unwrap();
+        let run = |size: usize| each(&list, (size, 0.01), &a, |i, a| Ok((*i, a.together))).unwrap();
         // In order, and small ones together.
         assert!(run(10).iter().enumerate().all(|(k, r)| *r == (k, true)));
         // Each keeps the machine busy by itself, or the first failed and none knows how large they are.
         assert!(run(SMALL).iter().chain(&run(usize::MAX)).all(|r| !r.1));
         // As many as fit, not all or none. Other tests hold memory, so this goes by a given amount.
-        assert_eq!([(SMALL - 1, 1.0), (SMALL - 1, 0.1), (1000, 1.0), (SMALL, 100.0)].map(|(n, gb)| abreast(n, gb)), [3, 1, 6, 1]);
-        assert_eq!(each(&list, 10, &a, |i, _| if *i == 7 { Err("seven".into()) } else { Ok(()) }).unwrap_err(), "seven");
+        assert_eq!([(SMALL - 1, 1.0), (SMALL - 1, 0.1), (1000, 1.7), (SMALL, 100.0)].map(|(n, gb)| abreast((n, 0.4), gb)), [2, 1, 4, 1]);
+        assert_eq!(each(&list, (10, 0.01), &a, |i, _| if *i == 7 { Err("seven".into()) } else { Ok(()) }).unwrap_err(), "seven");
     }
 
     /// What signoff says about its own error must hold against a mesh much finer still.

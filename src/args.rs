@@ -4,10 +4,11 @@ use serde_json::{Map, Value};
 use std::cell::RefCell;
 
 /// What to write for fields whose shape is easy to get wrong.
-const SHAPES: [(&str, &str); 5] = [
+const SHAPES: [(&str, &str); 6] = [
     ("goals", r#"[{"s": "S11", "max_db": -10}]"#),
     ("pairs", "[[1, 2], [3, 4]]"),
     ("set", r#"{"L": 19} or [{"L": 19}, {"L": 20}]"#),
+    ("vary", r#"["L", "w"] or {"L": [18, 22]}"#),
     ("layer", r#""top""#),
     ("pattern", r#"{"at_ghz": 2.4, "drive": [[1, 1, 0], [2, 1, 90]]}"#),
 ];
@@ -123,12 +124,19 @@ pub fn read<T: DeserializeOwned>(v: &Value) -> Result<T, String> {
 pub fn explain(k: &str, e: &str) -> String {
     let shape = SHAPES.iter().find(|s| s.0 == k).map_or(String::new(), |s| format!("; write it like {}", s.1));
     let e = if shape.is_empty() { plain(e).replace("an array of length 2", "[x, y]") } else { plain(e) };
+    let e = if k == "pairs" { e.replace("a point is [x, y]", "a pair is two ports, [1, 3]") } else { e };
     format!("{k}: {e}{shape}")
 }
 
 fn plain(e: &str) -> String {
     if e.starts_with("data did not match") {
         return "cannot make sense of this".into();
+    }
+    if e.ends_with("expected fewer elements in array") {
+        return "a list in it is too long; a point is [x, y]".into();
+    }
+    if let Some((k, shape)) = SHAPES.iter().find(|s| e == format!("missing field `{}`", s.0)) {
+        return format!("missing field `{k}`, such as {shape}");
     }
     e.replace("struct Goal", "an object").replace("invalid type: ", "got ").replace("expected f64", "expected a number").replace("expected u32", "expected a whole number").replace("expected usize", "expected a whole number").replace("a sequence", "a list")
 }
@@ -168,6 +176,7 @@ mod tests {
             (json!({"a": 1, "goals": [{}]}), "goals: missing field `a`"),
             (json!({"a": 1, "pairs": [1, 2]}), "pairs: got integer `1`, expected an array of length 2; write it like [[1, 2]"),
             (json!({"pairs": [[1, 2]]}), "missing field `a`"),
+            (json!({"a": 1, "pairs": [[1, 2, 3]]}), "pairs: a list in it is too long"),
             (json!({"a": 1, "b": 1}), "unknown field `b`"),
         ] {
             let e = read::<T>(&v).unwrap_err();

@@ -1,7 +1,7 @@
 # YAEMS design format
 
 A design is one JSON object. Lengths are mm unless `"units"` is `"mil"`, `"um"` or `"in"`. x is right, y is up, origin anywhere.
-Any coordinate or size may be a number or a string expression over `params`, e.g. `"w/2 + 0.1"` (`+ - * / ( )`).
+Coordinates and sizes of copper, vias, parts and ports, part values and `widen` may be numbers or string expressions over `params`, e.g. `"w/2 + 0.1"` (`+ - * / ( )`). The stackup, `z0`, the sweep and goals take plain numbers.
 
 ```json
 {
@@ -62,9 +62,9 @@ Touching shapes on one layer connect. Different nets touching is an error, excep
 **simulate**
 - `design`: a design, a path to one, or a handle `d_...`. Relative paths, also of exports, start where the server was started; use full ones over MCP. `set`: new param values, or a list of such sets to compare.
 - `from_ghz`, `to_ghz`: the band, over the design's `sweep`. In GHz, 0.001 to 200. A design without a sweep keeps the first band given, or takes that of its goals with 10% around. Goals outside the band are not checked, and the result says so.
-- `fidelity`: `sketch` (about 10 cells per wavelength), `design` (default, 18 or more), `signoff` (28 and up). Tune with the first, confirm with the last. `signoff` solves again on finer meshes until S moves by less than 0.005, or by less than 0.01 apart from a shift of up to 0.1% in frequency. It says how far off S may still be, and shows goals on the last two meshes. It takes 3 to 20 times as long as `design`. With a list of sets, and in `optimize`, it solves each version once, without this check.
-- `vary_fab`: `true` to check whether the goals survive a factory that does not make the board exactly as drawn. It solves the board with copper wider and narrower, `er` high and low, laminate thick and thin, one at a time, then the combinations (at most three) that look worst for the goals; another may still be worse. All dielectrics but solder mask move together.
-  - Needs goals that are met as drawn. Use it on the final design with `signoff`: the usual mesh only finds out what hurts which goal, and gives no verdict. At `signoff` whatever comes close is solved there, and each goal `holds`, `MISSES` or is `TOO CLOSE TO CALL`, when it is nearer to its limit than the mesh can tell. A goal that stays far from its limit in all of them, by more than the usual mesh may be off, is judged on those `design` level values alone, and its line says so. Where `signoff` does not converge within the band of a goal, that goal gets no verdict. Five small boards took 4 to 8 times as long as `signoff` alone, so raise `max_s`.
+- `fidelity`: `sketch` (about 10 cells per wavelength), `design` (default, 18 or more), `signoff` (28 and up). Tune with the first, confirm with the last. `signoff` solves again on finer meshes until S moves by less than 0.005, or by less than 0.01 apart from a shift of up to 0.1% in frequency. It says how far off S may still be, and shows goals on the last two meshes. It takes 3 to 30 times as long as `design`. With a list of sets, and in `optimize`, it solves each version once, without this check, and says so.
+- `vary_fab`: `true` to check whether the goals survive a factory that does not make the board exactly as drawn. It solves the board with copper wider and narrower, `er` high and low, laminate thick and thin, one at a time, then all three at once in all eight combinations. Between those it looks only where a resonance would pass a goal on its way, and solves the board there: `er high, 40% of the way`. All dielectrics but solder mask move together.
+  - Needs goals that are met as drawn. Use it on the final design with `signoff`: the usual mesh only finds out what hurts which goal, and gives no verdict. At `signoff` whatever comes close is solved there, and each goal `holds`, `MISSES` or is `TOO CLOSE TO CALL`, when it is nearer to its limit than the mesh can tell. A goal that no change brings within reach of its limit, by what the usual mesh may be off for each, is judged on those `design` level values alone, and its line says so. Where `signoff` does not converge within the band of a goal, that goal gets no verdict. Five small boards took 4 to 8 times as long as `signoff` alone, so raise `max_s`.
   - A miss with one change at a time is a FAIL. One with several at once is reported beside it, as that is rarer: leave more margin if you build many.
   - Defaults, none of them your fab's figures: trace width +-0.025 mm, that is +-0.0125 mm for each edge (1 mil on 1 oz copper); with `tand` up to 0.005 `er` +-2% and thickness +-7.5%, as for RF laminates; else +-5% and +-10%. For FR-4 the 5% is our assumption and needs a laminate of known make: across all FR-4 it is 10% or more. Give your own as `{"width": 0.02, "er_pct": 3, "h_pct": 5}`, width in the units of the design; 0 leaves one out.
   - It is a range check. It does not say how many boards will pass.
@@ -72,16 +72,17 @@ Touching shapes on one layer connect. Different nets touching is an error, excep
   - To see one version in detail, query the `r_...` beside it.
 - The error `signoff` states is about the mesh alone: it does not cover tolerances of the board (see `vary_fab`), nor the limits of the model listed here, such as laminates without edges.
 - `max_s`: time allowed for the whole call, all sets of a list together; default 120. What is estimated to take longer is refused, and a sweep that runs out of time stops early and says so.
-- `threads`, `gpu`: how much of the machine to use. By default all threads, and the GPU where it helps. On a 12-core laptop 4 threads gave about 3/4 of the speed and 8 nearly all of it, so give several calls at once a few each. S does not depend on it. Whoever runs the server can set a ceiling with the variables `YAEMS_THREADS`, `YAEMS_GPU=0` and `YAEMS_MEMORY` (GB for each solve). A solve that needs more than 70% of the free memory is refused, so run large boards one at a time.
+- `threads`, `gpu`: how much of the machine to use. By default all threads, and the GPU where it helps. On a 12-core laptop 4 threads gave about 3/4 of the speed and 8 nearly all of it, so give several calls at once a few each. S does not depend on it. Whoever runs the server can set a ceiling with the variables `YAEMS_THREADS`, `YAEMS_GPU=0` and `YAEMS_MEMORY` (GB for all solves of the server together, 0.5 at the least). Calls that do not fit beside each other take turns. A solve that needs more than 70% of the free memory by itself is refused.
 - `dry_run`: only validate, with warnings, unknowns, and time and memory estimated for these threads.
 - `goals`, `pairs`: as above; they replace those in the design and stay with the handle.
+- A goal is a PASS or a FAIL by its worst point. The mesh may be off by more than a goal has to spare: at `signoff` that is `TOO CLOSE TO CALL` and no pass, at `sketch` and `design` the line says by how much.
 
 **optimize**, to meet goals by changing params
 - `design`, `goals`, `pairs`, `from_ghz`, `to_ghz`, `fidelity`, `max_s`, `threads`, `gpu`: as for simulate.
-- `vary`: names of params that hold numbers, `["L", "inset"]`, within 30% of their present values, or `{"L": [18, 22]}` with bounds; a value outside them starts at the nearest. Two to four that matter work best; do not include the width of a 50 ohm trace.
+- `vary`: names of params that hold numbers, `["L", "inset"]`, within 30% of their present values, or `{"L": [18, 22]}` with bounds; one without any effect is left as it is and named; a value outside them starts at the nearest. Two to four that matter work best; do not include the width of a 50 ohm trace.
 - Goals are worked on over bands widened by the frequency error of the mesh, so that a pass is a safe one. It stops at some 3 dB to spare, or when nothing improves. When one simulation takes over 3 s it settles for 0.5 dB, so set tighter goals if you need more. An S goal with `min_db` near 0 and an efficiency count in smaller steps.
 - If no solution is near, it returns the point that meets most goals and says how far off the rest are. It moves the copper that is there; a filter with too few resonators needs another layout, not `optimize`.
-- Reports each goal's margin per +1% of each param, which also serves as a tolerance check. Boards that are slow to simulate take one run per param first; tune those with `sketch`, then confirm.
+- Reports how each goal's margin changes with +1% of each param, and with -1% where that is not simply the opposite, as at an optimum where both lose. That also serves as a tolerance check. Boards that are slow to simulate take one run per param first; tune those with `sketch`, then confirm.
 
 **line**
 - `stackup` (layers, a path to a design, or a handle `s_...`), `f_ghz`, and `units`, which holds for all lengths of the call.
@@ -91,7 +92,7 @@ Touching shapes on one layer connect. Different nets touching is an error, excep
 **query**, on a result handle `r_...`
 - `s`: traces by the names goals use. `at_ghz`: list of frequencies; or `from_ghz`, `to_ghz`, `points`. `format`: `db`, `db_deg`, or `z` for input impedance.
 - `goals`, `pairs`: checked against the stored result.
-- `export`: path of a Touchstone file, columns in order of port id, `points` frequencies (default 401). A path ending in `.json` gets the design instead, with its present params; `result` may then also be a design handle `d_...`, which adds the goals.
+- `export`: path of a Touchstone file, columns in order of port id, `points` frequencies (default 401) from `from_ghz` to `to_ghz` (default the whole band). A file of that name is replaced, and the answer says so. Where ports differ in `z0`, S in the file is referred to 50 ohm, as the format has one impedance for all, and the answer says so. A path ending in `.json` gets the design instead, with its present params; `result` may then also be a design handle `d_...`, which adds goals and pairs; a result does not know them.
 - `pattern`: `at_ghz` with `port`, or with `drive` `[[port, amplitude, degrees], ...]`, each port once; `phi` planes (default 0 and 90), `step` in degrees, `export` to a CSV file.
 
 **dc**, voltage drop with steady current. Needs no ports and no sweep. `set` is one object here, not a list.

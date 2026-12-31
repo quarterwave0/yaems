@@ -325,6 +325,101 @@ fn nonsense_is_refused() {
     assert!(first["id"] == 1 && second.contains("\"id\":2"), "{first} {second}");
 }
 
+/// Mistakes on the command line get an answer that names them, and none is taken for something else.
+#[test]
+fn the_command_line_says_what_is_wrong() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("shell");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    let run = |args: &[&str], input: &str| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_yaems")).args(args).env("YAEMS_CACHE", dir.join("cache")).current_dir(&dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        // It may end without reading this.
+        let _ = c.stdin.take().unwrap().write_all(input.as_bytes());
+        let o = c.wait_with_output().unwrap();
+        (o.status.success(), String::from_utf8(o.stdout).unwrap(), String::from_utf8(o.stderr).unwrap())
+    };
+    for (args, want) in [
+        (&["simulat", "a.json"][..], "unknown command \"simulat\""),
+        (&["simulate", "--fast"], "unknown option --fast"),
+        (&["simulate", "a.json", "b.json"], "what is \"b.json\""),
+        (&["check"], "name a design file"),
+        (&["check", "a.json", "--jsn"], "unknown option --jsn"),
+        (&["simulate"], "no arguments"),
+        (&["mcp", "now"], "takes no \"now\""),
+        (&["simulate", "nothing.json"], "shell"),
+    ] {
+        let (ok, _, e) = run(args, "");
+        assert!(!ok && e.contains(want), "{args:?}: {e}");
+    }
+    for args in [&["check", "--help"][..], &["mcp", "--help"], &["help", "query"], &["simulate", "--help"], &["version"]] {
+        let (ok, o, e) = run(args, "");
+        assert!(ok && !o.is_empty() && e.is_empty(), "{args:?}: {e}");
+    }
+    let d = json!({"params": {"L": 9}, "stackup": [{"copper":"top"},{"er":4.3,"h":0.8},{"copper":"gnd","plane":true}], "copper": [{"layer":"top","net":"A","path":[[0,0],["L",0]],"width":1.5}],
+        "ports": [{"id":1,"at":[0,0],"layer":"top","ref":"gnd"},{"id":2,"at":["L",0],"layer":"top","ref":"gnd"}], "sweep": {"from_ghz":1,"to_ghz":2}, "goals": [{"s":"S11","max_db":-10}]});
+    std::fs::write(dir.join("a.json"), d.to_string()).unwrap();
+    // A bare design, from a file or stdin, and its result by handle.
+    let (ok, o, e) = run(&["simulate", "-"], &d.to_string());
+    assert!(ok && o.contains("goals: 1/1 pass"), "{o}{e}");
+    let (r, id) = (o[7..17].to_owned(), o.split("design ").nth(1).unwrap()[..10].to_owned());
+    assert!(run(&["query", &r], "").1.contains("S21"));
+    // One with a mistake is still one, and `check` finds what a simulation would.
+    let mut bad = d.clone();
+    bad["coper"] = bad["copper"].take();
+    assert!(run(&["simulate"], &bad.to_string()).2.contains("unknown field \"coper\""));
+    let mut via = d.clone();
+    via["vias"] = json!([{"at": [4, 0], "drill": 0.3}]);
+    std::fs::write(dir.join("via.json"), via.to_string()).unwrap();
+    let (ok, _, e) = run(&["check", "via.json"], "");
+    assert!(!ok && e.contains("runs into plane"), "{e}");
+    let (ok, o, _) = run(&["check", "a.json"], "");
+    assert!(ok && o.contains("\nsimulation: "), "{o}");
+    // What it lacks, goals out of its band, and arguments around a design with mistakes of their own.
+    let look = |args: Value, want: &str| {
+        std::fs::write(dir.join("c.json"), args.to_string()).unwrap();
+        let (ok, o, e) = run(&["check", "c.json"], "");
+        assert!((o + &e).contains(want) && ok == want.starts_with(' '), "{want}: {e}");
+    };
+    let with = |k: &str, v: Value| { let mut d = d.clone(); d[k] = v; d };
+    look(with("ports", json!([])), " for lack of ports");
+    look({ let mut d = d.clone(); d.as_object_mut().unwrap().remove("sweep"); d }, " for lack of a band");
+    look(with("goals", json!([{"s":"S11","from_ghz":7,"to_ghz":8,"max_db":-10}])), " would not be checked: S11");
+    look(json!({"design": "a.json", "set": {"L": 5}}), " unknowns");
+    look(json!({"design": "a.json", "vary": ["L"]}), " already simulated");
+    look(json!({"design": "a.json", "vary": ["Q"]}), "no param \"Q\"");
+    look(json!({"design": "a.json", "golas": []}), "unknown field `golas`");
+    look(json!({"design": "a.json", "goals": [{"s":"S99","max_db":-10}]}), "S99");
+    let (ok, _, e) = run(&["simulate"], &with("ports", json!([])).to_string());
+    assert!(!ok && e.contains("no ports"), "{e}");
+    // Files: whole paths, a word when one is replaced, no hidden ones, and the band asked for.
+    let query = |a: Value| run(&["query"], &a.to_string());
+    let (ok, o, e) = query(json!({"result": r, "export": "x.s4p", "from_ghz": 1.5, "to_ghz": 2, "points": 3}));
+    let text = std::fs::read_to_string(dir.join("x.s2p")).unwrap();
+    assert!(ok && o.contains("wrote ") && o.contains("shell") && text.lines().filter(|l| !l.starts_with(['!', '#'])).map(|l| l.split(' ').next().unwrap()).eq(["1500000000", "1750000000", "2000000000"]), "{o}{e}{text}");
+    assert!(query(json!({"result": r, "export": "x"})).1.contains("replaced "));
+    for bad in ["sub/", "", "sub"] {
+        let a = json!({"result": id, "export": if bad == "sub" { "sub/.json/".into() } else { format!("{bad}.json/") }});
+        assert!(!query(a).0);
+        assert!(bad == "sub" || !query(json!({"result": r, "export": bad})).0);
+    }
+    assert!(query(json!({"result": r, "export": "r.json"})).1.contains("export the design handle"));
+    assert!(query(json!({"result": id, "export": "d.json"})).0 && std::fs::read_to_string(dir.join("d.json")).unwrap().contains("goals"));
+}
+
+/// A client that closes the input still learns that its call came to nothing.
+#[test]
+fn a_call_cut_off_gets_an_answer() {
+    let mut s = Server::start();
+    s.ask("initialize", json!({"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}));
+    let long = json!({"design": "examples/hairpin.json", "vary": ["arm", "s12", "s23", "t"], "from_ghz": 0.5, "to_ghz": 11.3, "goals": [{"s":"S11","max_db":-60}], "max_s": 500});
+    writeln!(s.1, "{}", json!({"jsonrpc": "2.0", "id": "x", "method": "tools/call", "params": {"name": "optimize", "arguments": long}})).unwrap();
+    drop(s.1);
+    let mut l = String::new();
+    s.2.read_line(&mut l).unwrap();
+    assert!(l.contains("\"id\":\"x\"") && l.contains("input was closed"), "{l}");
+    assert!(s.0.wait().unwrap().success());
+}
+
 /// Limits someone set but that cannot be read must not be passed over, and reports keep each other.
 #[test]
 fn settings_and_reports() {

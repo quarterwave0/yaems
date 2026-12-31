@@ -206,6 +206,24 @@ def arcs_of_version_5():
     assert path[0] == [11.0, 2.0] and path[-1] == [10.0, 1.0], path
 
 
+@test
+def options_that_cannot_be_meant():
+    with tempfile.TemporaryDirectory() as tmp:
+        pcb = os.path.join(tmp, "b.kicad_pcb")
+        text = board(ENDS, zone("GND", "B.Cu"))
+        open(pcb, "w", encoding="utf-8").write(text)
+        for args, want in ((["--band", "2"], "--band takes"), (["--band", "2-4"], "--band takes"), (["--band", "4,1"], "--band goes"), (["--band", "2000,3000"], "--band goes"), (["--margin", "0"], "--margin is"), (["--margin=-3"], "--margin is"),
+                           (["--box=0,0,1"], "--box takes"), (["--box=0,0,1,1"], "nothing of these nets"), (["--plane", "In7.Cu"], "no copper layer In7.Cu"), (["-o", pcb], "names the board file"), (["-o", os.path.join(tmp, "no", "x.json")], "cannot write")):
+            r = subprocess.run([sys.executable, ROOT / "importers/kicad.py", pcb, "S", *args], capture_output=True, text=True, encoding="utf-8")
+            assert r.returncode and want in r.stderr and "Traceback" not in r.stderr and "make sense" not in r.stderr, (args, r.stderr)
+        assert open(pcb, encoding="utf-8").read() == text
+        # A file that goes is named, and none is promised without nets.
+        out = os.path.join(tmp, "x.json")
+        for args, want in ((["-o", out], "nothing written"), (["S", "-o", out], "wrote"), (["S", "-o", out], "replaced")):
+            r = subprocess.run([sys.executable, ROOT / "importers/kicad.py", pcb, *args], capture_output=True, text=True, encoding="utf-8")
+            assert want in r.stderr and bool(r.returncode) == (want == "nothing written"), (args, r.stderr)
+
+
 for name, f in tests.items():
     f()
     print("ok", name.replace("_", " "))

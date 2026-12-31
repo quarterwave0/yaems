@@ -2,7 +2,6 @@
 use crate::args;
 use crate::expr::{self, Params};
 use crate::stack::{Layer, Stack};
-use crate::wiring::xy;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use std::collections::BTreeMap;
@@ -18,6 +17,56 @@ pub fn unit_scale(u: Option<&str>) -> Result<f64, String> {
         Some("um") => Ok(1e-3),
         Some("in") => Ok(25.4),
         Some(u) => Err(format!("unknown units \"{u}\"; use mm, mil, um or in")),
+    }
+}
+
+/// The unit a design is drawn in, for messages about it.
+#[derive(Clone, Copy, Debug)]
+pub struct Unit {
+    /// Its length in mm.
+    scale: f64,
+    name: &'static str,
+}
+
+impl Unit {
+    pub fn of(scale: f64) -> Self {
+        let name = [(1.0, "mm"), (0.0254, "mil"), (1e-3, "um"), (25.4, "in")].iter().find(|u| u.0 == scale).map_or("mm", |u| u.1);
+        Self { scale: if name == "mm" { 1.0 } else { scale }, name }
+    }
+
+    /// A number of mm in this unit, as precise as with so many decimals in mm.
+    fn number(self, mm: f64, decimals: i32) -> f64 {
+        let k = 10f64.powi(decimals + self.scale.log10().ceil() as i32);
+        (mm / self.scale * k).round() / k + 0.0
+    }
+
+    /// A length with its unit.
+    pub fn len(self, mm: f64) -> String {
+        format!("{} {}", self.number(mm, 3), self.name)
+    }
+
+    /// A small length with its unit.
+    pub fn fine(self, mm: f64) -> String {
+        format!("{} {}", self.number(mm, 4), self.name)
+    }
+
+    /// A place on the board, as it would be typed.
+    pub fn at(self, p: P2) -> String {
+        format!("({}, {})", self.number(p[0], 3), self.number(p[1], 3))
+    }
+
+    /// A length without its unit, not rounded.
+    pub fn exact(self, mm: f64) -> f64 {
+        mm / self.scale
+    }
+
+    /// The same, rounded.
+    pub fn bare(self, mm: f64) -> f64 {
+        self.number(mm, 3)
+    }
+
+    pub fn name(self) -> &'static str {
+        self.name
     }
 }
 
@@ -44,11 +93,16 @@ pub fn read(path: &str) -> Result<Value, String> {
         None => {}
     }
     let mut text = String::new();
-    std::fs::File::open(path).and_then(|f| f.take(MOST + 1).read_to_string(&mut text)).map_err(|e| format!("cannot read {}: {e}", clip(path)))?;
+    std::fs::File::open(path).and_then(|f| f.take(MOST + 1).read_to_string(&mut text)).map_err(|e| format!("cannot read {}: {e}", clip(&whole(path))))?;
     if text.len() as u64 > MOST {
         return Err(format!("{path} is over {} MB, too large for a design", MOST / 1_000_000));
     }
     crate::args::parse_once(&text).map_err(|e| format!("{path}: {e}"))
+}
+
+/// The whole path of a file, as a relative one starts wherever the program was started.
+pub fn whole(path: &str) -> String {
+    std::path::absolute(path).map_or_else(|_| path.into(), |p| p.display().to_string())
 }
 
 /// The start of a text that may be long, to repeat in an error.
@@ -140,6 +194,9 @@ pub struct Design {
     pub ports: Vec<Port>,
     pub parts: Vec<Part>,
     pub sweep: Option<(f64, f64)>,
+    pub unit: Unit,
+    /// How far `widen` moved the edges of copper, out or in.
+    pub grown: f64,
     /// The copper of each layer as it comes out, where `widen` makes it differ from what is drawn.
     made: BTreeMap<usize, Vec<Op>>,
 }
@@ -315,7 +372,7 @@ fn entries<T: DeserializeOwned, U>(d: &Map<String, Value>, key: &str, mut f: imp
     let items = v.as_array().ok_or(format!("{key} must be an array"))?;
     let mut out = vec![];
     for (i, item) in items.iter().enumerate() {
-        let raw = args::read::<T>(item).map_err(|e| format!("{key}[{i}]: {e}"))?;
+        let raw = args::read::<T>(item).map_err(|e| format!("{key}[{i}]: {e}{}", if e.ends_with("expected a number") && e.contains("got string") { "; expressions over params are for coordinates and sizes only" } else { "" }))?;
         out.extend(f(raw).map_err(|e| format!("{key}[{i}]: {e}"))?);
         // One entry may stand for many, such as a row of vias.
         if out.len() > MANY {
@@ -399,7 +456,7 @@ impl Design {
         if pours * (shapes.len() + vias.len()) > 50 * MANY {
             return Err(format!("{pours} pours next to {} shapes and vias are too many; keep to the part of the board that matters", shapes.len() + vias.len()));
         }
-        let mut out = Self { stack, shapes, vias: vec![], ports, parts, sweep: sweep.map(|s| (s.from_ghz * 1e9, s.to_ghz * 1e9)), made: BTreeMap::new() };
+        let mut out = Self { stack, shapes, vias: vec![], ports, parts, sweep: sweep.map(|s| (s.from_ghz * 1e9, s.to_ghz * 1e9)), unit: Unit::of(scale), grown: 0.0, made: BTreeMap::new() };
         // A via without a net takes the net of the copper it lands on.
         for v in &mut vias {
             if v.net.is_none() {
@@ -410,7 +467,7 @@ impl Design {
         out.vias = vias;
         let widen = d.get("widen").map_or(Ok(0.0), |v| c.len(&Num(v.clone()))).map_err(|e| format!("widen: {e}"))?;
         if widen != 0.0 {
-            out.widen(widen).map_err(|e| format!("with copper {:.4} mm {} than drawn, {e}", widen.abs(), if widen > 0.0 { "wider" } else { "narrower" }))?;
+            out.widen(widen).map_err(|e| format!("with copper {} {} than drawn, {e}", out.unit.len(widen.abs()), if widen > 0.0 { "wider" } else { "narrower" }))?;
         }
         Ok(out)
     }
@@ -419,16 +476,17 @@ impl Design {
     /// or in. Drills stay. Ports and parts go with the edge they sit on.
     fn widen(&mut self, by: f64) -> Result<(), String> {
         let e = by / 2.0;
+        self.grown = e;
         for s in &self.shapes {
             if let (Outline::Path { width, .. }, false, None) = (&s.outline, s.cut, s.pour)
                 && width + by < 1e-3
             {
-                return Err(format!("copper[{}], {width} mm wide, is etched away", s.number));
+                return Err(format!("copper[{}], {} wide, is etched away", s.number, self.unit.len(*width)));
             }
         }
         for v in &self.vias {
             if v.clear.unwrap_or(0.2) - by < 1e-3 {
-                return Err(format!("the gap around the via at {} closes", xy(v.at)));
+                return Err(format!("the gap around the via at {} closes", self.unit.at(v.at)));
             }
         }
         // Moved as a whole: shapes that only touch would come apart if each shrank by itself.
@@ -442,7 +500,7 @@ impl Design {
             moved.extend(was.iter().flat_map(|l| rim(l, e)).map(|p| (p, if e > 0.0 { Act::Add } else { Act::Cut })));
             let now = as_ops(&crate::mesh::outline_to(&moved, &[], 1e-4)?);
             if e > 0.0 && let Some((k, p)) = self.closed(layer, &was, &now, e) {
-                return Err(format!("a gap beside copper[{k}] closes near {} on {}", xy(p), self.stack.name(layer)));
+                return Err(format!("a gap beside copper[{k}] closes near {} on {}", self.unit.at(p), self.stack.name(layer)));
             }
             // A point that is on no edge stays, for the usual error.
             let go = |p: &mut P2| {
@@ -477,6 +535,20 @@ impl Design {
             s.pour = s.pour.map(|c| c - by);
         }
         Ok(())
+    }
+
+    /// The shortest coil or capacitor on a board that has both.
+    pub fn trap(&self) -> Option<f64> {
+        let l = self.parts.iter().filter(|p| matches!(p.element, Element::L { .. })).count();
+        let c = self.parts.iter().filter(|p| matches!(p.element, Element::C { .. })).count();
+        let long = self.parts.iter().filter(|p| !matches!(p.element, Element::R(_))).map(|p| (p.to[0] - p.from[0]).hypot(p.to[1] - p.from[1])).fold(f64::MAX, f64::min);
+        (l > 0 && c > 0).then_some(long.max(0.2))
+    }
+
+    /// Where a point that was on the edge of copper as drawn went with it, if the edge moved in.
+    pub fn drawn_in(&self, layer: usize, p: P2) -> P2 {
+        let Some(now) = self.made.get(&layer).filter(|now| self.grown < 0.0 && !copper(now.iter().filter(|o| inside(&o.0, p)).map(|o| &o.1))) else { return p };
+        nearest_edge(now, p).filter(|x| x.0 < 0.01 - 1.5 * self.grown).map_or(p, |x| x.1)
     }
 
     /// Where copper with its edges moved out by `e` fills a gap beside a drawn shape: just beyond the
@@ -588,7 +660,7 @@ impl Design {
                 if gap < 1e-4 {
                     errors.push(format!("short: copper[{i}] ({na}) touches copper[{j}] ({nb}) on {}", name(a.layer)));
                 } else if gap < 0.05 {
-                    warnings.push(format!("copper[{i}] ({na}) and copper[{j}] ({nb}) are only {gap:.3} mm apart on {}", name(a.layer)));
+                    warnings.push(format!("copper[{i}] ({na}) and copper[{j}] ({nb}) are only {} apart on {}", self.unit.len(gap), name(a.layer)));
                 }
             }
             for v in &self.vias {
@@ -597,7 +669,7 @@ impl Design {
                     && na != nv
                     && overlap(pa, &[circle(v.at, if self.has_pad(v, a.layer) { v.pad } else { v.drill } / 2.0)])
                 {
-                    errors.push(format!("short: via at ({}, {}) ({nv}) hits copper[{i}] ({na}) on {}", v.at[0], v.at[1], name(a.layer)));
+                    errors.push(format!("short: via at {} ({nv}) hits copper[{i}] ({na}) on {}", self.unit.at(v.at), name(a.layer)));
                 }
             }
         }
@@ -613,7 +685,7 @@ impl Design {
                 let apart = (v.at[0] - w.at[0]).hypot(v.at[1] - w.at[1]);
                 // Stacked vias share a layer but no height.
                 if apart < 0.5 * (v.drill + w.drill) && v.span.0.max(w.span.0) < v.span.1.min(w.span.1) {
-                    errors.push(if apart < 1e-3 { format!("there are two vias at {}; remove one", xy(v.at)) } else { format!("the holes of the vias at {} and {} overlap; move them {:.3} mm apart or more, or remove one", xy(v.at), xy(w.at), 0.5 * (v.drill + w.drill) + 0.2) });
+                    errors.push(if apart < 1e-3 { format!("there are two vias at {}; remove one", self.unit.at(v.at)) } else { format!("the holes of the vias at {} and {} overlap; move them {} apart or more, or remove one", self.unit.at(v.at), self.unit.at(w.at), self.unit.len(0.5 * (v.drill + w.drill) + 0.2)) });
                     continue;
                 }
                 let (Some(nv), Some(nw)) = (&v.net, &w.net) else { continue };
@@ -623,7 +695,7 @@ impl Design {
                 let r = |v: &Via, l: usize| if self.has_pad(v, l) { v.pad } else { v.drill } / 2.0;
                 let copper = |l: &usize| matches!(self.stack.0[*l], crate::stack::Layer::Copper { .. });
                 if apart < 0.5 * (v.pad + w.pad) && let Some(l) = (v.span.0.max(w.span.0)..=v.span.1.min(w.span.1)).filter(copper).find(|l| apart < r(v, *l) + r(w, *l)) {
-                    errors.push(format!("short: via at ({}, {}) ({nv}) touches via at ({}, {}) ({nw}) on {}", v.at[0], v.at[1], w.at[0], w.at[1], name(l)));
+                    errors.push(format!("short: via at {} ({nv}) touches via at {} ({nw}) on {}", self.unit.at(v.at), self.unit.at(w.at), name(l)));
                 }
             }
         }
@@ -639,7 +711,14 @@ impl Design {
                 let (_, s, poly) = blank[k];
                 todo.extend((0..blank.len()).filter(|j| !seen[*j] && blank[*j].1.layer == s.layer && touch(poly, &blank[*j].2)));
                 nets.extend(solid.iter().filter(|(_, o, p)| o.layer == s.layer && !o.tie && !s.tie && touch(poly, p)).filter_map(|o| o.1.net.clone()));
-                nets.extend(self.vias.iter().filter(|v| !v.tie && !s.tie && v.span.0 <= s.layer && s.layer <= v.span.1 && touch(poly, &[circle(v.at, if self.has_pad(v, s.layer) { v.pad } else { v.drill } / 2.0)])).filter_map(|v| v.net.clone()));
+                let end = |v: &Via, l: usize| [circle(v.at, if self.has_pad(v, l) { v.pad } else { v.drill } / 2.0)];
+                for v in self.vias.iter().filter(|v| !v.tie && !s.tie && v.span.0 <= s.layer && s.layer <= v.span.1 && touch(poly, &end(v, s.layer))) {
+                    nets.extend(v.net.clone());
+                    // One without a net carries on to other layers.
+                    let on = |o: &Shape, p: &Vec<Vec<P2>>| v.net.is_none() && o.layer != s.layer && v.span.0 <= o.layer && o.layer <= v.span.1 && touch(p, &end(v, o.layer));
+                    todo.extend((0..blank.len()).filter(|j| !seen[*j] && on(blank[*j].1, &blank[*j].2)));
+                    nets.extend(solid.iter().filter(|(_, o, p)| !o.tie && on(o, p)).filter_map(|o| o.1.net.clone()));
+                }
             }
             nets.sort();
             nets.dedup();
@@ -662,13 +741,13 @@ impl Design {
         for (k, p) in self.parts.iter().enumerate() {
             for q in self.parts[k + 1..].iter().filter(|q| q.layer == p.layer) {
                 if room([p.from, p.to], [q.from, q.to]) < 0.08 {
-                    errors.push(format!("{} and {} lie on top of each other; place them side by side, at least 0.1 mm apart", p.name, q.name));
+                    errors.push(format!("{} and {} lie on top of each other; place them side by side, at least {} apart", p.name, q.name, self.unit.len(0.1)));
                 }
             }
         }
         for (k, p) in self.ports.iter().enumerate() {
             for q in self.ports[k + 1..].iter().filter(|q| q.layer == p.layer && (q.at[0] - p.at[0]).hypot(q.at[1] - p.at[1]) < 0.01) {
-                errors.push(format!("ports {} and {} are at the same place, {}; put each at its own trace end", p.id, q.id, xy(p.at)));
+                errors.push(format!("ports {} and {} are at the same place, {}; put each at its own trace end", p.id, q.id, self.unit.at(p.at)));
             }
         }
         let mut need_edge: Vec<(String, usize, P2)> = vec![];
@@ -688,11 +767,11 @@ impl Design {
         for (what, layer, at) in need_edge {
             match nearest_edge(ops.entry(layer).or_insert_with(|| self.layer_ops(layer)), at) {
                 None => errors.push(format!("{what}: no copper on {}", name(layer))),
-                Some((d, q)) if d > 0.01 => errors.push(format!("{what} at ({}, {}) must sit on a copper edge; nearest edge on {} is {d:.3} mm away at ({:.3}, {:.3}){}", at[0], at[1], name(layer), q[0], q[1], self.swallowed(layer, at))),
+                Some((d, q)) if d > 0.01 => errors.push(format!("{what} at {} must sit on a copper edge; nearest edge on {} is {} away at {}{}", self.unit.at(at), name(layer), self.unit.len(d), self.unit.at(q), self.swallowed(layer, at))),
                 _ => {}
             }
         }
-        let bare: Vec<String> = self.vias.iter().filter(|v| v.net.is_none()).map(|v| format!("via at ({}, {}) has no net, so pours keep clear of it", v.at[0], v.at[1])).collect();
+        let bare: Vec<String> = self.vias.iter().filter(|v| v.net.is_none()).map(|v| format!("via at {} has no net, so pours keep clear of it", self.unit.at(v.at))).collect();
         warnings.extend(some(bare, "vias without a net"));
         for layer in 0..self.stack.0.len() {
             let on: Vec<_> = self.shapes.iter().enumerate().filter(|(_, s)| s.layer == layer).collect();
@@ -703,9 +782,11 @@ impl Design {
                 warnings.push(format!("{} is a solid plane, so shapes and cuts drawn on it have no effect. Vias on other nets pass it in clearance holes, which are modelled", name(layer)));
             }
         }
-        warnings.extend(self.stack.doubts());
+        warnings.extend(self.stack.doubts(self.unit));
         if errors.is_empty() {
-            warnings.extend(some(crate::wiring::warnings(self), "such warnings"));
+            let (wrong, odd) = crate::wiring::look(self);
+            errors.extend(wrong);
+            warnings.extend(some(odd, "such warnings"));
         }
         (some(errors, "errors"), warnings)
     }
@@ -800,7 +881,7 @@ fn offset(p: &[P2], e: f64) -> Vec<P2> {
 /// Closest point on the true copper boundary of a layer.
 fn nearest_edge(ops: &[Op], p: P2) -> Option<(f64, P2)> {
     let copper = |q: P2| copper(ops.iter().filter(|(poly, _)| inside(poly, q)).map(|o| &o.1));
-    let mut edges: Vec<(f64, P2, P2)> = vec![];
+    let mut edges: Vec<(f64, P2, P2, P2)> = vec![];
     for (poly, ..) in ops {
         for i in 0..poly.len() {
             let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
@@ -812,12 +893,14 @@ fn nearest_edge(ops: &[Op], p: P2) -> Option<(f64, P2)> {
             let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l2).clamp(0.0, 1.0);
             let q = [a[0] + t * dx, a[1] + t * dy];
             let e = 1e-4 / l2.sqrt();
-            edges.push(((q[0] - p[0]).hypot(q[1] - p[1]), q, [-dy * e, dx * e]));
+            // At a corner there is copper on neither side of the edge, or on both.
+            let t = t.clamp((10.0 * e).min(0.5), 1.0 - (10.0 * e).min(0.5));
+            edges.push(((q[0] - p[0]).hypot(q[1] - p[1]), q, [a[0] + t * dx, a[1] + t * dy], [-dy * e, dx * e]));
         }
     }
     edges.sort_by(|a, b| a.0.total_cmp(&b.0));
     // A real edge has copper on one side only.
-    edges.into_iter().find(|(_, q, e)| copper([q[0] + e[0], q[1] + e[1]]) != copper([q[0] - e[0], q[1] - e[1]])).map(|(d, q, _)| (d, q))
+    edges.into_iter().find(|(_, _, m, e)| copper([m[0] + e[0], m[1] + e[1]]) != copper([m[0] - e[0], m[1] - e[1]])).map(|(d, q, ..)| (d, q))
 }
 
 pub fn resolve_params(v: Option<&Value>) -> Result<Params, String> {
@@ -930,7 +1013,8 @@ fn via(c: &Ctx, stack: &Stack, v: RawVia) -> Result<Vec<Via>, String> {
                 let n = (dx.hypot(dy) / pitch - 1e-9).ceil().max(1.0);
                 let step = dx.hypot(dy) / n;
                 if step < drill {
-                    return Err(format!("the holes overlap: they are {step:.3} mm apart and {drill} mm wide; make pitch larger than drill, by 0.2 mm or more"));
+                    let unit = Unit::of(c.scale);
+                    return Err(format!("the holes overlap: they are {} apart and {} wide; make pitch larger than drill, by {} or more", unit.len(step), unit.len(drill), unit.len(0.2)));
                 }
                 if pts.len() as f64 + n > 10_000.0 {
                     return Err("too many vias; check pitch".into());
@@ -1131,7 +1215,10 @@ fn spacing(a: &[Vec<P2>], b: &[Vec<P2>]) -> f64 {
 }
 
 pub fn check(path: &str, as_json: bool) -> Result<String, String> {
-    let v = crate::tools::bare(&read(path)?)?;
+    let given = read(path)?;
+    // Or arguments for a tool, with the design inside.
+    let call = if given.get("copper").is_none() && given.get("design").is_some() { given } else { json!({"design": given}) };
+    let v = crate::tools::bare(&call["design"])?;
     let d = Design::parse(&v)?;
     if as_json && !d.made.is_empty() {
         return Err("--json gives the copper as drawn; take widen out first".into());
@@ -1167,8 +1254,13 @@ pub fn check(path: &str, as_json: bool) -> Result<String, String> {
             hi[k] = hi[k].max(p[k]);
         }
     }
-    let mut out = format!("ok: {} copper layers, {} shapes over {:.1} x {:.1} mm, {} vias, {} ports, {} parts", names.len(), d.shapes.len(), (hi[0] - lo[0]).max(0.0), (hi[1] - lo[1]).max(0.0), d.vias.len(), d.ports.len(), d.parts.len());
-    for w in warnings {
+    let mut out = format!("ok: {} copper layers, {} shapes over {} x {}, {} vias, {} ports, {} parts", names.len(), d.shapes.len(), d.unit.bare((hi[0] - lo[0]).max(0.0)), d.unit.len((hi[1] - lo[1]).max(0.0)), d.vias.len(), d.ports.len(), d.parts.len());
+    // What would stop a simulation is a mistake too, and only shows when it is prepared.
+    let more = crate::tools::prepare(&call)?;
+    if !more.is_empty() {
+        out += &format!("\nsimulation: {more}");
+    }
+    for w in warnings.iter().filter(|w| !more.contains(*w)) {
         out += &format!("\nwarning: {w}");
     }
     Ok(out)
@@ -1327,7 +1419,7 @@ mod tests {
         let two = |net: &str| json!([{"layer":"top","net":"RF","path":[[0,0],[20,0]],"width":1.0}, {"layer":"top","net":net,"rect":[0,0.55,20,2]}]);
         fails(0.04, two("X"), "");
         fails(0.06, two("X"), "closes near");
-        fails(0.06, two("RF"), "0.0600 mm wider than drawn, a gap beside copper[0] closes near");
+        fails(0.06, two("RF"), "0.06 mm wider than drawn, a gap beside copper[0] closes near");
         fails(-1.0, two("X"), "copper[0], 1 mm wide, is etched away");
         fails(0.3, base()["copper"].clone(), "closes near");
         fails(0.05, base()["copper"].clone(), "");
@@ -1360,6 +1452,11 @@ mod tests {
         fails("/copper/0/layer", json!("tpo"), "stackup has: top, gnd");
         fails("/ports/0/at", json!([0, 0.75]), "nearest edge on top is 0.");
         fails("/copper/1", json!({"layer":"top","net":"X","rect":[5,-2,6,2]}), "short: copper[0] (RF) touches copper[1] (X)");
+        let mut w = base();
+        w["units"] = "mil".into();
+        w["ports"][0]["at"] = json!([-100, 0]);
+        let e = Design::parse(&w).unwrap().problems().0.join("; ");
+        assert!(e.contains("port 1 at (-100, 0) must sit") && e.contains(" is 95 mil away at (-5, 0)"), "{e}");
         // An entry on two layers still counts once.
         fails("/copper", json!([{"layer":["top","gnd"],"net":"A","rect":[0,0,5,5]}, {"layer":"top","net":"B","rect":[4,0,9,5]}]), "short: copper[0] (A) touches copper[1] (B)");
         fails("/copper/1", json!({"layer":"top","net":"X","rect":[5,0.5,6,2]}), "short: copper[0] (RF) touches copper[1] (X)");
@@ -1372,7 +1469,7 @@ mod tests {
         fails("/ports/0/at", json!("0,0"), "at: got string \"0,0\", expected [x, y]");
         fails("/vias/0/pitch", json!(0.2), "the holes overlap");
         fails("/vias", json!([{"at":[5,3],"drill":0.3,"net":"GND"},{"at":[5,3],"drill":0.3,"net":"GND"}]), "two vias at (5, 3)");
-        fails("/vias", json!([{"at":[5,3],"drill":0.3,"net":"GND"},{"at":[5.2,3],"drill":0.3,"net":"GND"}]), "overlap; move them 0.500 mm apart");
+        fails("/vias", json!([{"at":[5,3],"drill":0.3,"net":"GND"},{"at":[5.2,3],"drill":0.3,"net":"GND"}]), "overlap; move them 0.5 mm apart");
         fails("/ports", json!([{"id":1,"at":[0,0],"layer":"top","ref":"gnd"},{"id":2,"at":[0,0],"layer":"top","ref":"gnd"}]), "ports 1 and 2 are at the same place");
         fails("/copper/1/net", json!("RF"), "A pour on the same net (RF) covers the end");
         let with = |k: &str, x: Value| {

@@ -723,9 +723,7 @@ def convert(b, nets, a):
     if any(abs(c) > 2200 for p in far for c in p):
         raise SystemExit(f"copper at {next(p for p in far if max(map(abs, p)) > 2200)} mm: no board is that large, so the file is damaged")
     if a.box:
-        box = [float(v) for v in a.box.split(",")]
-        if len(box) != 4:
-            raise SystemExit("--box takes x0,y0,x1,y1")
+        box = a.box
         box = [min(box[0], box[2]), min(box[1], box[3]), max(box[0], box[2]), max(box[1], box[3])]
     else:
         pts = [p for t in filter(mine, b.tracks) for p in t["pts"]] + [p for x in filter(mine, b.pads + b.polys) for p in x["poly"]] + [v["at"] for v in filter(mine, b.vias)]
@@ -738,6 +736,8 @@ def convert(b, nets, a):
             box = [max(box[0], min(p[0] for p in edge)), max(box[1], min(p[1] for p in edge)), min(box[2], max(p[0] for p in edge)), min(box[3], max(p[1] for p in edge))]
             pads = [q for x in filter(mine, b.pads + b.polys) for q in x["poly"]]
             box = [f([v] + [q[i % 2] + s for q in pads]) for i, (v, f, s) in enumerate(zip(box, (min, min, max, max), (-0.1, -0.1, 0.1, 0.1)))]
+    if not any(box[0] < p[0] < box[2] and box[1] < p[1] < box[3] for t in filter(mine, b.tracks) for p in t["pts"]) and not any(box[0] < p["at"][0] < box[2] and box[1] < p["at"][1] < box[3] for p in filter(mine, b.pads)):
+        raise SystemExit(f"nothing of these nets lies in x {box[0]:g} to {box[2]:g}, y {box[1]:g} to {box[3]:g}; give --box in the coordinates that KiCad shows")
     within = lambda p, r=0: box[0] - r < p[0] < box[2] + r and box[1] - r < p[1] < box[3] + r
 
     # Layers that one net fills wherever they come near the nets. What else is on them further off is dropped.
@@ -768,6 +768,9 @@ def convert(b, nets, a):
 
     outlines = [r for r in (clip_poly(o, box) for o in b.outlines) if r]
     planes = {}
+    odd = [l for l in a.plane or [] if l not in b.copper and l != "none"]
+    if odd:
+        raise SystemExit(f"--plane: no copper layer {', '.join(odd)}; there are {', '.join(b.copper)}, or none")
     for l in b.copper:
         if a.plane:
             if l in a.plane:
@@ -942,8 +945,7 @@ def convert(b, nets, a):
     if parts:
         d["parts"] = [{**p, "from": out(p["from"]), "to": out(p["to"])} for p in parts]
     if a.band:
-        lo, hi = (float(v) for v in a.band.split(","))
-        d["sweep"] = {"from_ghz": lo, "to_ghz": hi}
+        d["sweep"] = {"from_ghz": a.band[0], "to_ghz": a.band[1]}
     notes.append(f"kept x {box[0]:.2f} to {box[2]:.2f}, y {box[1]:.2f} to {box[3]:.2f} of the board; (0, 0) in the design is ({box[0]:.2f}, {box[3]:.2f}) there, and y points up")
     return d
 
@@ -969,6 +971,31 @@ def rules(path):
     return out
 
 
+def numbers(text, n, what):
+    """The numbers of an option, or an end with what it takes."""
+    try:
+        out = [float(v) for v in text.split(",")]
+    except ValueError:
+        out = []
+    if len(out) != n or not all(map(math.isfinite, out)):
+        raise SystemExit(f"{what}, but got {text!r}")
+    return out
+
+
+def options(a):
+    """Look at these before the board, which has no part in a wrong one."""
+    if not (math.isfinite(a.margin) and a.margin > 0):
+        raise SystemExit(f"--margin is the mm of board to keep around the nets, more than 0, but got {a.margin:g}")
+    a.box = a.box and numbers(a.box, 4, "--box takes x0,y0,x1,y1 in mm")
+    if a.box and (a.box[0] == a.box[2] or a.box[1] == a.box[3]):
+        raise SystemExit("--box has no size; it takes two opposite corners, x0,y0,x1,y1")
+    a.band = a.band and numbers(a.band, 2, "--band takes two frequencies in GHz, such as 2,3")
+    if a.band and not 0.001 <= a.band[0] <= a.band[1] <= 200:
+        raise SystemExit(f"--band goes from the lower to the higher frequency in GHz, 0.001 to 200, but got {a.band[0]:g},{a.band[1]:g}")
+    if a.out and os.path.exists(a.out) and os.path.exists(a.board) and os.path.samefile(a.out, a.board):
+        raise SystemExit("-o names the board file itself, which would be lost; give the design a name of its own")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("board")
@@ -981,6 +1008,7 @@ def main():
     p.add_argument("--plane", action="append")
     p.add_argument("--band")
     a = p.parse_args()
+    options(a)
     try:
         b = Board(parse(open(a.board, encoding="utf-8").read()), rules(a.board))
     except (OSError, ValueError) as e:
@@ -995,13 +1023,20 @@ def main():
         print("layers:", ", ".join(b.copper))
         for n in sorted(n for n in set(size) | set(pads) if n and "(no" not in n):
             print(f"{n}: {size.get(n, 0):.1f} mm of track; pads {', '.join(pads.get(n, ['none'])[:6])}{' ...' if len(pads.get(n, [])) > 6 else ''}")
+        if a.out:
+            raise SystemExit(f"nothing written to {a.out}: name the nets to import, after the board")
         return
     text = dump(convert(b, a.nets, a))
+    word = "replaced" if a.out and os.path.exists(a.out) else "wrote"
     if a.out:
-        open(a.out, "w", encoding="utf-8").write(text)
+        try:
+            with open(a.out, "w", encoding="utf-8") as f:
+                f.write(text)
+        except OSError as e:
+            raise SystemExit(f"cannot write {a.out}: {e.strerror}")
     else:
         print(text, end="")
-    print("\n".join(list(dict.fromkeys(b.notes)) + ([f"wrote {a.out}; next: yaems check {a.out}"] if a.out else [])), file=sys.stderr)
+    print("\n".join(list(dict.fromkeys(b.notes)) + ([f"{word} {a.out}; next: yaems check {a.out}"] if a.out else [])), file=sys.stderr)
 
 
 if __name__ == "__main__":

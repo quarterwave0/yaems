@@ -11,7 +11,6 @@ use crate::expr::{self, Params};
 use crate::mesh::{outline_to, root};
 use crate::stack::Layer;
 use crate::tools::num;
-use crate::wiring::xy;
 use faer::linalg::solvers::Solve;
 use faer::sparse::linalg::solvers::Llt;
 use faer::sparse::{SparseColMat, Triplet};
@@ -227,7 +226,7 @@ fn pieces(d: &Design, board: (P2, P2), scale: f64) -> Result<Vec<Piece>, String>
             let ops: Vec<Op> = match d.stack.plane_net(layer) {
                 Some(net) => {
                     let foreign = d.vias.iter().filter(|v| v.span.0 <= layer && layer <= v.span.1 && v.net.as_deref() != Some(net));
-                    [(rect(board.0, board.1), Act::Add)].into_iter().chain(foreign.map(|v| (circle(v.at, v.pad / 2.0 + v.clear.unwrap_or(0.2)), Act::Cut))).collect()
+                    [(rect(board.0, board.1), Act::Add)].into_iter().chain(d.shapes.iter().filter(|s| s.cut && s.layer == layer).map(|s| (s.outline.polygon(), Act::Cut))).chain(foreign.map(|v| (circle(v.at, v.pad / 2.0 + v.clear.unwrap_or(0.2)), Act::Cut))).collect()
                 }
                 None => d.layer_ops(layer),
             };
@@ -250,25 +249,26 @@ fn pieces(d: &Design, board: (P2, P2), scale: f64) -> Result<Vec<Piece>, String>
 }
 
 /// The area a pin at `at` is soldered to: the size given, else the pad drawn there, else a disc.
-fn landing(d: &Design, layer: usize, at: P2, size: Option<P2>, others: &[P2]) -> (Vec<P2>, String) {
+/// A pad is not taken whole if `shared`, and a disc is at most `most` wide.
+fn landing(d: &Design, layer: usize, at: P2, size: Option<P2>, shared: &dyn Fn(&dyn Fn(P2) -> bool) -> bool, most: f64) -> (Vec<P2>, String) {
     if let Some([w, h]) = size {
-        return if h == 0.0 { (circle(at, w / 2.0), format!("disc {} mm", num(w))) } else { (rect([at[0] - w / 2.0, at[1] - h / 2.0], [at[0] + w / 2.0, at[1] + h / 2.0]), format!("{} x {} mm", num(w), num(h))) };
+        return if h == 0.0 { (circle(at, w / 2.0), format!("disc {}", d.unit.len(w))) } else { (rect([at[0] - w / 2.0, at[1] - h / 2.0], [at[0] + w / 2.0, at[1] + h / 2.0]), format!("{} x {}", d.unit.bare(w), d.unit.len(h))) };
     }
     let on = |p: &[P2], q: P2| inside(p, q) || edge_distance(p, q) < 1e-3;
     let drawn = |path: bool| {
         d.shapes.iter().filter(move |s| s.layer == layer && !s.cut && s.pour.is_none() && matches!(s.outline, Outline::Path { .. }) == path).map(|s| (s, s.outline.polygon())).filter(|(_, p)| on(p, at))
     };
     let size = |p: &[P2]| { let (lo, hi) = bounds(p); [hi[0] - lo[0], hi[1] - lo[1]] };
-    let pad = drawn(false).map(|(_, p)| p).filter(|p| size(p).iter().all(|s| *s <= PAD) && !others.iter().any(|q| on(p, *q))).min_by(|a, b| area(a).abs().total_cmp(&area(b).abs()));
+    let pad = drawn(false).map(|(_, p)| p).filter(|p| size(p).iter().all(|s| *s <= PAD) && !shared(&|q| on(p, q))).min_by(|a, b| area(a).abs().total_cmp(&area(b).abs()));
     if let Some(p) = pad {
         let s = size(&p);
-        return (p, format!("pad {} x {} mm", num(s[0]), num(s[1])));
+        return (p, format!("pad {} x {}", d.unit.bare(s[0]), d.unit.len(s[1])));
     }
     if let Some(v) = d.vias.iter().find(|v| v.span.0 <= layer && layer <= v.span.1 && dist(v.at, at) <= v.pad / 2.0) {
-        return (circle(v.at, v.pad / 2.0), format!("via pad {} mm", num(v.pad)));
+        return (circle(v.at, v.pad / 2.0), format!("via pad {}", d.unit.len(v.pad)));
     }
-    let width = drawn(true).filter_map(|(s, _)| if let Outline::Path { width, .. } = s.outline { Some(width) } else { None }).fold(DISC, f64::min);
-    (circle(at, width / 2.0), format!("disc {} mm", num(width)))
+    let width = drawn(true).filter_map(|(s, _)| if let Outline::Path { width, .. } = s.outline { Some(width) } else { None }).fold(DISC, f64::min).min(most);
+    (circle(at, width / 2.0), format!("disc {}", d.unit.len(width)))
 }
 
 /// Triangles on all live pieces together.
@@ -521,10 +521,15 @@ fn combine(nets: &[Net], ends: &[Terminal], r: &dyn Fn(usize, usize) -> f64) -> 
     Ok(out)
 }
 
+/// How far off copper a point may be, in mm, and still count as on it.
+const ON: f64 = 0.01;
+
 /// The net of the copper at a point: what is drawn there goes before a pour or plane around it.
 fn net_at(d: &Design, layer: usize, p: P2) -> Option<String> {
-    let on = |pour: bool| d.shapes.iter().filter(move |s| s.layer == layer && !s.cut && !s.tie && s.pour.is_some() == pour).filter(|s| inside(&s.outline.polygon(), p)).find_map(|s| s.net.clone());
-    let via = || d.vias.iter().find(|v| v.span.0 <= layer && layer <= v.span.1 && dist(v.at, p) <= v.pad / 2.0).and_then(|v| v.net.clone());
+    // Points often lie on the very end of a trace.
+    let holds = |s: &design::Shape| { let o = s.outline.polygon(); inside(&o, p) || design::edge_distance(&o, p) < ON };
+    let on = |pour: bool| d.shapes.iter().filter(move |s| s.layer == layer && !s.cut && !s.tie && s.pour.is_some() == pour).filter(|s| holds(s)).find_map(|s| s.net.clone());
+    let via = || d.vias.iter().find(|v| v.span.0 <= layer && layer <= v.span.1 && dist(v.at, p) < v.pad / 2.0 + ON).and_then(|v| v.net.clone());
     on(false).or_else(via).or_else(|| on(true)).or_else(|| d.stack.plane_net(layer).map(str::to_owned))
 }
 
@@ -539,8 +544,9 @@ fn read_terminals(d: &Design, a: &Args, p: &Params, scale: f64) -> Result<Vec<Te
                 (None, Some(a)) => Drive::Amps(value(a, p, "a")?),
                 _ => return Err("give either v (volts it is held at; its current is worked out) or a (amps it draws; negative feeds in), not both. For the resistance between two points: \"v\": 0 at one, \"a\": 1 at the other".into()),
             };
+            let layer = d.stack.find(&t.layer)?;
             let point = |v: &Value| match v.as_array().map(Vec::as_slice) {
-                Some([x, y]) => Ok([len(x, "at")?, len(y, "at")?]),
+                Some([x, y]) => Ok(d.drawn_in(layer, [len(x, "at")?, len(y, "at")?])),
                 _ => Err("at is [x, y], or a list of those for several pins".to_owned()),
             };
             let points = |v: &Value| match v.as_array() {
@@ -557,7 +563,7 @@ fn read_terminals(d: &Design, a: &Args, p: &Params, scale: f64) -> Result<Vec<Te
             if size.is_some_and(|s| !(s[0] > 0.0 && s[1] >= 0.0)) {
                 return Err("size must be positive".into());
             }
-            let (name, layer) = (t.name.unwrap_or_else(|| format!("T{}", i + 1)), d.stack.find(&t.layer)?);
+            let name = t.name.unwrap_or_else(|| format!("T{}", i + 1));
             // Pins on different nets would be shorted by the part.
             let net = |p: &P2| net_at(d, layer, *p);
             let same = |l: &[P2]| l.iter().find_map(|p| net(p).filter(|n| net(&l[0]).is_some_and(|m| m != *n)));
@@ -595,14 +601,18 @@ fn read_terminals(d: &Design, a: &Args, p: &Params, scale: f64) -> Result<Vec<Te
     Ok(out)
 }
 
-/// Solve what the `dc` section of a design asks for.
-/// Mistakes in the `dc` of a design that need no solving to see.
+/// Mistakes in the `dc` of a design that need no solving to see, if there are none in its copper.
 pub fn check(v: &Value) -> Result<(), String> {
-    let a: Args = args::read(&v["dc"])?;
-    read_terminals(&Design::parse(v)?, &a, &design::resolve_params(v.get("params"))?, design::scale_of(v)?).map(|_| ())
+    if Design::parse(v)?.problems().0.is_empty() { work(v, true, &|| false).map(|_| ()) } else { Ok(()) }
 }
 
+/// Solve what the `dc` section of a design asks for.
 pub fn analyze(v: &Value, stop: &(dyn Fn() -> bool + Sync)) -> Result<Report, String> {
+    work(v, false, stop)
+}
+
+/// `look` ends it before anything is solved.
+fn work(v: &Value, look: bool, stop: &(dyn Fn() -> bool + Sync)) -> Result<Report, String> {
     let cancelled = || if stop() { Err("cancelled".to_string()) } else { Ok(()) };
     let scale = design::scale_of(v)?;
     let d = Design::parse(v)?;
@@ -621,7 +631,15 @@ pub fn analyze(v: &Value, stop: &(dyn Fn() -> bool + Sync)) -> Result<Report, St
     if !(1e-3..=1.0).contains(&plating) {
         return Err("plating_um must be 1 to 1000".into());
     }
+    if a.max_drop_mv.is_some_and(|m| !(m > 0.0)) {
+        return Err("max_drop_mv is a limit in mV and must be positive".into());
+    }
     let mut out = Report { max_drop_mv: a.max_drop_mv, ..Default::default() };
+    for l in 0..d.stack.0.len() {
+        if let Some(own) = d.stack.plane_net(l) && let Some(s) = d.shapes.iter().find(|s| s.layer == l && !s.cut && s.net.as_deref() != Some(own)) {
+            out.notes.push(format!("copper[{}] is drawn on {}, a solid plane, and does not interrupt it here; cut the plane around it if it should", s.number, d.stack.name(l)));
+        }
+    }
 
     // The edge of the board matters to solid planes only.
     let drawn: Vec<P2> = d.shapes.iter().filter(|s| !s.cut).flat_map(|s| s.outline.polygon()).chain(d.vias.iter().flat_map(|v| rect([v.at[0] - v.pad / 2.0, v.at[1] - v.pad / 2.0], [v.at[0] + v.pad / 2.0, v.at[1] + v.pad / 2.0]))).chain(ends.iter().flat_map(|t| t.at.clone())).collect();
@@ -637,8 +655,8 @@ pub fn analyze(v: &Value, stop: &(dyn Fn() -> bool + Sync)) -> Result<Report, St
     let pieces = pieces(&d, (lo, hi), 1.0 / warm)?;
     let find = |layer: usize, at: P2| pieces.iter().enumerate().filter(|p| p.1.layer == layer).map(|(i, p)| (p.off(at), i)).min_by(|a, b| a.0.total_cmp(&b.0));
     let on = |layer: usize, at: P2, what: &str| match find(layer, at) {
-        Some((off, i)) if off < 0.01 => Ok(i),
-        Some((off, _)) => Err(format!("{what} at {} is not on copper of {}; the nearest is {off:.3} mm away", xy(at), d.stack.name(layer))),
+        Some((off, i)) if off < ON => Ok(i),
+        Some((off, _)) => Err(format!("{what} at {} is not on copper of {}; the nearest is {} away", d.unit.at(at), d.stack.name(layer), d.unit.len(off))),
         None => Err(format!("{what}: there is no copper on {}", d.stack.name(layer))),
     };
 
@@ -649,7 +667,7 @@ pub fn analyze(v: &Value, stop: &(dyn Fn() -> bool + Sync)) -> Result<Report, St
     // The first pin of each terminal goes by the number of the terminal.
     for (i, at, t) in ends.iter().enumerate().map(|(i, t)| (i, t.at[0], t)).chain(ends.iter().enumerate().flat_map(|(i, t)| t.at[1..].iter().map(move |p| (i, *p, t)))) {
         let others: Vec<P2> = ends.iter().enumerate().filter(|(j, o)| *j != i && o.layer == t.layer).flat_map(|o| o.1.at.clone()).collect();
-        let (poly, what) = landing(&d, t.layer, at, t.size, &others);
+        let (poly, what) = landing(&d, t.layer, at, t.size, &|on| others.iter().any(|q| on(*q)), DISC);
         if contacts.len() >= ends.len() {
             shorts.push([i, contacts.len()]);
         }
@@ -666,8 +684,11 @@ pub fn analyze(v: &Value, stop: &(dyn Fn() -> bool + Sync)) -> Result<Report, St
         if matches!(q.element, Element::L { .. }) {
             coils.push((q.name.as_str(), i));
         }
-        for at in [q.from, q.to] {
-            contacts.push(Contact { piece: on(q.layer, at, &q.name)?, poly: landing(&d, q.layer, at, None, &[]).0, what: String::new(), of: None });
+        // Its two ends must stay apart, and it must not join terminals that share a piece of copper.
+        let long = dist(q.from, q.to);
+        for (at, far) in [(q.from, q.to), (q.to, q.from)] {
+            let shared = |on: &dyn Fn(P2) -> bool| on(far) || ends.iter().filter(|t| t.layer == q.layer && t.at.iter().any(|p| on(*p))).count() > 1;
+            contacts.push(Contact { piece: on(q.layer, at, &q.name)?, poly: landing(&d, q.layer, at, None, &shared, if long < DISC { 0.8 * long } else { DISC }).0, what: q.name.clone(), of: None });
         }
         if ohm > 0.0 { links.push(Link { ends: [i, i + 1], ohm, what: What::Part }) } else { shorts.push([i, i + 1]) }
     }
@@ -715,7 +736,7 @@ pub fn analyze(v: &Value, stop: &(dyn Fn() -> bool + Sync)) -> Result<Report, St
         let to: Vec<usize> = nets.iter().map(|n| group[contacts[n.1[0]].piece]).filter(|g| *g != mine).collect();
         let gap = (0..pieces.len()).filter(|i| group[*i] == mine).flat_map(|i| (0..pieces.len()).filter(|j| to.contains(&group[*j])).map(move |j| (i, j))).filter(|(i, j)| pieces[*i].layer == pieces[*j].layer)
             .flat_map(|(i, j)| [(i, j), (j, i)]).flat_map(|(i, j)| pieces[i].outer.iter().map(move |p| (i, j, *p))).map(|(i, j, p)| (pieces[j].off(p), p, pieces[i].layer)).min_by(|a, b| a.0.total_cmp(&b.0)).filter(|g| g.0 < 0.1);
-        let gap = gap.map_or(String::new(), |(g, p, l)| format!(" (gap of {g:.3} mm at {} on {})", xy(p), d.stack.name(l)));
+        let gap = gap.map_or(String::new(), |(g, p, l)| format!(" (gap of {} at {} on {})", d.unit.len(g), d.unit.at(p), d.stack.name(l)));
         let rest: Vec<String> = nets.iter().filter(|n| n.1 != *l).map(|n| names(&n.1)).collect();
         return Err(format!("nothing holds a voltage on the copper of {}{}{gap}. Give a terminal there v instead of a (0 for ground), or join the copper with vias or parts", names(l), if rest.is_empty() { String::new() } else { format!("; it is not joined to {}", rest.join(", nor to ")) }));
     }
@@ -752,13 +773,31 @@ pub fn analyze(v: &Value, stop: &(dyn Fn() -> bool + Sync)) -> Result<Report, St
     let rims: Vec<Vec<P2>> = contacts.iter().map(|c| c.poly.clone()).chain(barrels.iter().map(|b| rim(b.0))).collect();
     let touch = |a: usize, b: usize| home(a) == home(b) && (rims[a].iter().any(|p| inside(&rims[b], *p)) || rims[b].iter().any(|p| inside(&rims[a], *p)));
     let mut one: Vec<usize> = (0..rims.len()).collect();
+    let mut joined = one.clone();
     for a in (0..contacts.len()).filter(|a| live[home(*a)]) {
         for b in (a + 1..rims.len()).filter(|b| touch(a, *b)) {
             if let (Some(i), Some(j)) = (contacts[a].of, contacts.get(b).and_then(|c| c.of)) && i != j {
                 return Err(format!("the contacts of {} ({}) and {} ({}) overlap; give them a smaller size", ends[i].name, contacts[a].what, ends[j].name, contacts[b].what));
             }
             shorts.push([a, b]);
+            let (a, b) = (root(&mut joined, a), root(&mut joined, b));
+            joined[a] = b;
         }
+    }
+    // Contacts of parts lie where they must, so they may still bridge what is close.
+    for q in 0..contacts.len() {
+        if let Some(i) = contacts[q].of && let Some(j) = (0..q).filter_map(|p| contacts[p].of.filter(|j| *j != i && root(&mut joined, p) == root(&mut joined, q))).next() {
+            let by = (0..contacts.len()).find(|p| contacts[*p].of.is_none() && root(&mut joined, *p) == root(&mut joined, q)).map_or("a via", |p| contacts[p].what.as_str());
+            return Err(format!("the contacts of {} and {} both overlap {by}, which would short them; give them a smaller size", ends[j].name, ends[i].name));
+        }
+    }
+    for l in links.iter().filter(|l| matches!(l.what, What::Part)) {
+        if root(&mut joined, l.ends[0]) == root(&mut joined, l.ends[1]) {
+            out.notes.push(format!("the ends of {} lie on one contact, which bridges it, so it does nothing", contacts[l.ends[0]].what));
+        }
+    }
+    if look {
+        return Ok(out);
     }
     for [a, b] in shorts {
         let (a, b) = (root(&mut one, a), root(&mut one, b));
@@ -917,7 +956,7 @@ pub fn analyze(v: &Value, stop: &(dyn Fn() -> bool + Sync)) -> Result<Report, St
         let near: Vec<Near> = (0..rims.len()).filter(|g| live[home(*g)]).map(|g| {
             let (lo, hi) = bounds(&rims[g]);
             let small = (hi[0] - lo[0]).min(hi[1] - lo[1]);
-            (home(g), &rims[g][..], (lo, hi), if g < contacts.len() { 0.25 * small } else { 0.5 * small })
+            (home(g), &rims[g][..], (lo, hi), if g < contacts.len() { 0.25 * small } else { 0.5 * small }, small)
         }).collect();
         out.spots = crowded(&d, &m, &e, &pieces, &slopes, &near, 293.0 + a.temp_c.unwrap_or(20.0) - 20.0);
         break;
@@ -935,11 +974,15 @@ pub fn run(v: &Value, stop: &(dyn Fn() -> bool + Sync)) -> Result<String, String
     let d = Design::parse(v)?;
     let mut out = String::new();
     let mv = |v: f64| num3(v.abs() * 1e3);
+    let u = |mm: f64| d.unit.bare(mm);
+    let wide = |mm: f64| format!("{} {}", num3(d.unit.exact(mm)), d.unit.name());
     let name = |i: usize| r.ends.iter().find(|e| e.index == i).map_or("", |e| &e.name);
     // Of many loads the worst will do.
     let back = |e: &End| r.ends.iter().find(|b| b.back && b.index == e.index + 1);
     // What a load loses, on the way back too if that was given.
-    let sag = |e: &End| back(e).map_or(e.drop.abs(), |b| (b.drop - e.drop).abs());
+    let lost = |e: &End| back(e).map_or(-e.drop, |b| b.drop - e.drop);
+    let sag = |e: &End| lost(e).abs();
+    let word = |e: &End| if lost(e) < 0.0 { "rise" } else { "drop" };
     // A return is part of the line of its load, unless that is on copper that goes nowhere.
     let part = |e: &End| e.back && r.ends.iter().any(|x| x.index + 1 == e.index);
     let mut loads: Vec<&End> = r.ends.iter().filter(|e| !e.held && !part(e)).collect();
@@ -952,19 +995,35 @@ pub fn run(v: &Value, stop: &(dyn Fn() -> bool + Sync)) -> Result<String, String
                 writeln!(out, "{} at {} V: {} {} A", e.name, num(e.v), if e.a > 0.0 { "takes in" } else { "gives" }, num3(e.a.abs())).unwrap();
             }
         } else if let Some(b) = back(e).filter(|_| !e.held) {
-            writeln!(out, "{} {} A: sees {:.4} V, drop {} mV + {} mV in return = {} mV", e.name, num(e.a), e.v - b.v, mv(e.drop), mv(b.drop), mv(sag(e))).unwrap();
+            // Either may go the other way, if other loads feed in.
+            let sign = lost(e).signum();
+            let (there, back) = (-e.drop * sign, b.drop * sign);
+            writeln!(out, "{} {} A: sees {:.4} V, {} {}{} mV {} {} mV in return = {} mV", e.name, num(e.a), e.v - b.v, word(e), if there < 0.0 { "-" } else { "" }, mv(there), if back < 0.0 { "-" } else { "+" }, mv(back), mv(sag(e))).unwrap();
         } else if e.held {
             writeln!(out, "{} held at {} V: {} {} A", e.name, num(e.v), if e.a > 0.0 { "takes in" } else { "gives" }, num3(e.a.abs())).unwrap();
         } else {
-            writeln!(out, "{} {} A: {:.4} V, {} {} mV", e.name, num(e.a), e.v, if e.drop > 0.0 { "rise" } else { "drop" }, mv(e.drop)).unwrap();
+            writeln!(out, "{} {} A: {:.4} V, {} {} mV", e.name, num(e.a), e.v, word(e), mv(e.drop)).unwrap();
         }
     }
     if brief {
         writeln!(out, "{} more loads: {} down to {} mV", loads.len() - 6, mv(sag(loads[6])), mv(sag(loads[loads.len() - 1]))).unwrap();
     }
     if let Some(most) = r.max_drop_mv {
-        let bad: Vec<String> = loads.iter().filter(|e| sag(e) * 1e3 > most).map(|e| format!("{} by {} mV", e.name, mv(sag(e) - most * 1e-3))).collect();
-        writeln!(out, "at most {most} mV: {}", if bad.is_empty() { "PASS".into() } else { format!("FAIL, over at {}", bad.join(", ")) }).unwrap();
+        // By how far each is over at least, and at most.
+        let off = |e: &End| back(e).map_or(e.err, |b| e.err + b.err);
+        let over = |e: &End| sag(e) - most * 1e-3;
+        let bad: Vec<String> = loads.iter().filter(|e| over(e) > off(e)).map(|e| format!("{} by {} mV{}", e.name, mv(over(e)), if lost(e) < 0.0 { " (a rise)" } else { "" })).collect();
+        let close: Vec<String> = loads.iter().filter(|e| over(e).abs() <= off(e)).map(|e| format!("{} at {} mV +-{}", e.name, num(sag(e) * 1e3), mv(off(e)))).collect();
+        let close = if close.is_empty() { String::new() } else { format!("too close to call: {}", close.join(", ")) };
+        writeln!(out, "at most {most} mV: {}", if loads.is_empty() {
+            "nothing to check, as no terminal draws current; give the loads with a".into()
+        } else if !bad.is_empty() {
+            format!("FAIL, over at {}{}{close}", bad.join(", "), if close.is_empty() { "" } else { "; " })
+        } else if close.is_empty() {
+            "PASS".into()
+        } else {
+            close
+        }).unwrap();
     }
     for (a, b, ohm, err) in &r.ohms {
         writeln!(out, "resistance {} to {}: {} mohm +-{:.1}%", name(*a), name(*b), num(ohm * 1e3), (100.0 * err / ohm.max(1e-12)).max(0.1)).unwrap();
@@ -981,13 +1040,13 @@ pub fn run(v: &Value, stop: &(dyn Fn() -> bool + Sync)) -> Result<String, String
     }
     let busy: Vec<_> = r.vias.iter().filter(|v| v.1 > 1e-6).collect();
     if !busy.is_empty() {
-        let list: Vec<String> = busy.iter().take(2).map(|v| format!("{} A at {} {}", num3(v.1), xy(v.0), degrees(v.2))).collect();
+        let list: Vec<String> = busy.iter().take(2).map(|v| format!("{} A at {} {}", num3(v.1), d.unit.at(v.0), degrees(v.2))).collect();
         write!(out, "\nvias: {} carry current, most {}", busy.len(), list.join(", ")).unwrap();
     }
     if !r.spots.is_empty() {
         let list: Vec<String> = r.spots.iter().map(|s| {
-            let what = s.neck.map_or(format!("crowds to {} A/mm in wide copper", num3(s.dense)), |(amps, w)| format!("{} A through {} mm, {} mm long", num3(amps), num3(w), num3(s.long)));
-            format!("{} {} {what} {}", d.stack.name(s.layer), xy(s.at.map(|x| (x * 10.0).round() / 10.0)), degrees(s.rise))
+            let what = s.neck.map_or(format!("crowds to {} A/mm in wide copper", num3(s.dense)), |(amps, w)| format!("{} A through {}, {} long", num3(amps), wide(w), wide(s.long)));
+            format!("{} {} {what} {}", d.stack.name(s.layer), d.unit.at(s.at.map(|x| (x * 10.0).round() / 10.0)), degrees(s.rise))
         }).collect();
         write!(out, "\nhottest copper: {}", list.join("; ")).unwrap();
     }
@@ -1006,7 +1065,7 @@ pub fn run(v: &Value, stop: &(dyn Fn() -> bool + Sync)) -> Result<String, String
         write!(out, "\nno pad is drawn at these, so contact taken as: {}; set size if not", assumed.join(", ")).unwrap();
     }
     if let Some((lo, hi)) = r.board {
-        write!(out, "\nplanes taken to end at [{}, {}, {}, {}]; set board if not", num(lo[0]), num(lo[1]), num(hi[0]), num(hi[1])).unwrap();
+        write!(out, "\nplanes taken to end at [{}, {}, {}, {}]; set board if not", u(lo[0]), u(lo[1]), u(hi[0]), u(hi[1])).unwrap();
     }
     for n in &r.notes {
         write!(out, "\nnote: {n}").unwrap();
@@ -1024,8 +1083,9 @@ fn degrees(rise: f64) -> String {
     if rise > 100.0 { "(over +100 C)".into() } else if rise < 1.0 { "(under +1 C)".into() } else { format!("(+{rise:.0} C)") }
 }
 
-/// Piece, outline and bounds of a contact, and how far around it current crowds because of it.
-type Near<'a> = (usize, &'a [P2], (P2, P2), f64);
+/// Piece, outline and bounds of a contact, how far around it current crowds because of it, and its
+/// smaller side.
+type Near<'a> = (usize, &'a [P2], (P2, P2), f64, f64);
 
 /// The places where current heats narrow copper most, worst first.
 fn crowded(d: &Design, m: &Mesh, e: &Edges, pieces: &[Piece], slopes: &[[P2; 2]], near: &[Near], kelvin: f64) -> Vec<Spot> {
@@ -1070,12 +1130,22 @@ fn crowded(d: &Design, m: &Mesh, e: &Edges, pieces: &[Piece], slopes: &[[P2; 2]]
     let outer = [d.stack.0.iter().position(copper), d.stack.0.iter().rposition(copper)];
     // The densest triangle of every square millimetre.
     let mut tried: HashSet<(usize, i64, i64)> = HashSet::new();
+    let mut close = tried.clone();
     let mut found: Vec<Spot> = vec![];
     for t in list {
         let (p, i) = (centre(t), m.of[t]);
         let cell = (i, p[0].floor() as i64, p[1].floor() as i64);
-        if tried.contains(&cell) || near.iter().any(|(j, l, (lo, hi), far)| *j == i && (0..2).all(|k| p[k] > lo[k] - far && p[k] < hi[k] + far) && (inside(l, p) || edge_distance(l, p) < *far)) {
+        if tried.contains(&cell) {
             continue;
+        }
+        // Current crowds around a contact, which says nothing about the copper. But copper narrower
+        // than the contact is a neck, however close.
+        let beside = |n: &&Near| n.0 == i && (0..2).all(|k| p[k] > n.2.0[k] - n.3 && p[k] < n.2.1[k] + n.3) && (inside(n.1, p) || edge_distance(n.1, p) < n.3);
+        if let Some(n) = near.iter().find(beside) {
+            let cell = (i, (4.0 * p[0]).floor() as i64, (4.0 * p[1]).floor() as i64);
+            if inside(n.1, p) || !close.insert(cell) || across(t, f64::MAX).0 > 0.8 * n.4 {
+                continue;
+            }
         }
         tried.insert(cell);
         let (w, amps) = across(t, WINDOW / 2.0);
@@ -1236,10 +1306,10 @@ mod tests {
             assert!(e.contains(want), "{want}: {e}");
         };
         let t = |x: f64, k: &str, v: f64| json!({"at":[x,0],"layer":"top",k:v});
-        fails(json!({"terminals": [t(0.0, "v", 5.0), t(20.0, "a", 1.0)]}), "copper of T2; it is not joined to T1 (gap of 0.030 mm");
+        fails(json!({"terminals": [t(0.0, "v", 5.0), t(20.0, "a", 1.0)]}), "copper of T2; it is not joined to T1 (gap of 0.03 mm");
         fails(json!({"terminals": [t(0.0, "a", 5.0), t(10.0, "a", 1.0)]}), "copper of T1, T2. Give");
         fails(json!({"terminals": [t(0.0, "v", 5.0), t(0.5, "a", 1.0)]}), "overlap");
-        fails(json!({"terminals": [t(0.0, "v", 5.0), t(25.0, "a", 1.0)]}), "T2 at (25, 0) is not on copper of top; the nearest is 5.000 mm away");
+        fails(json!({"terminals": [t(0.0, "v", 5.0), t(25.0, "a", 1.0)]}), "T2 at (25, 0) is not on copper of top; the nearest is 5 mm away");
         fails(json!({"terminals": [t(0.0, "v", 5.0), {"at":[10,0],"layer":"top"}]}), "terminals[1]: give either v");
         fails(json!({"terminals": [t(0.0, "v", 5.0), t(20.0, "v", 1.0)]}), "no two terminals are joined");
         fails(json!({"terminals": [t(0.0, "v", 5.0), t(10.0, "a", 1.0)], "temp": 5}), "unknown field `temp`");
@@ -1268,6 +1338,80 @@ mod tests {
         };
         fails(json!([[52,29],[52,23]]), Value::Null, "terminals[1]: the points in at are on different nets, 5V and GND");
         fails(json!([52,29]), json!([52,29]), "both on net 5V");
+        // At the very ends of traces too, and before anything is solved.
+        let rail = |at: Value, back: Value, more: Value| {
+            let mut d = json!({"stackup": [{"copper":"top"},{"er":4.3,"h":0.2},{"copper":"bot"}],
+                "copper": [{"layer":"top","net":"5V","path":[[0,0],[20,0]],"width":1}, {"layer":"top","net":"GND","path":[[0,3],[20,3]],"width":1}],
+                "dc": {"terminals": [{"name":"IN","layer":"top","at":[0,0],"return":[0,3],"v":5}, {"name":"LOAD","layer":"top","at":at,"return":back,"a":1}]}});
+            d["dc"].as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            (check(&d).err().unwrap_or_default(), analyze(&d, &|| false).err().unwrap_or_default())
+        };
+        for (at, back, more, want) in [
+            (json!([20, 0]), json!([20, 3]), json!({}), ""),
+            (json!([20, 0]), json!([10, 0.5]), json!({}), "both on net 5V"),
+            (json!([[20, 0], [20, 3]]), Value::Null, json!({}), "different nets, 5V and GND"),
+            (json!([20, 1]), json!([20, 3]), json!({}), "LOAD at (20, 1) is not on copper of top"),
+            (json!([20, 0]), json!([20, 3]), json!({"temp_c": 400}), "temp_c must be"),
+            (json!([0.1, 0]), json!([20, 3]), json!({}), "overlap"),
+        ] {
+            let (a, b) = rail(at, back, more);
+            assert!(a == b && (want.is_empty() && a.is_empty() || !want.is_empty() && a.contains(want)), "{want}: {a} | {b}");
+        }
+    }
+
+    /// The contacts of parts are a guess, which must short nothing, and terminals go with edges that
+    /// `widen` moves in.
+    #[test]
+    fn guessed_contacts_short_nothing() {
+        let ohms = |mut d: Value, bare: bool| {
+            if bare { d["parts"] = json!([]) }
+            analyze(&d, &|| false).unwrap().ohms[0].2 * 1e3
+        };
+        let pad = json!({"stackup": [{"copper": "top", "t": 0.035}, {"er": 4.3, "h": 1.0}, {"copper": "bot", "t": 0.035}], "copper": [{"layer": "top", "rect": [0, 0, 5, 1], "net": "A"}, {"layer": "top", "rect": [5.5, 0, 6.5, 1], "net": "B"}], "vias": [], "parts": [{"name": "R1", "layer": "top", "from": [5, 0.5], "to": [5.5, 0.5], "r": 10}], "dc": {"terminals": [{"name": "S", "at": [0.2, 0.5], "layer": "top", "v": 1}, {"name": "L", "at": [4.8, 0.5], "layer": "top", "a": 1}]}});
+        let slot = json!({"stackup": [{"copper": "top", "t": 0.035}, {"er": 4.3, "h": 1.0}, {"copper": "bot", "t": 0.035}], "copper": [{"layer": "top", "net": "A", "path": [[0, 0], [0, 20], [1.3, 20], [1.3, 0]], "width": 1}], "vias": [], "parts": [{"name": "R1", "layer": "top", "from": [0.5, 2], "to": [0.8, 2], "r": 100}], "dc": {"terminals": [{"name": "S", "at": [0, 0], "layer": "top", "v": 0}, {"name": "L", "at": [1.3, 0], "layer": "top", "a": 1}]}});
+        for (d, want) in [(pad, 1.83), (slot, 19.4)] {
+            let (with, without) = (ohms(d.clone(), false), ohms(d, true));
+            assert!((with / want - 1.0).abs() < 0.01 && (with / without - 1.0).abs() < 0.01, "{with} {without}");
+        }
+        let thin = json!({"stackup": [{"copper": "top", "t": 0.035}, {"er": 4.3, "h": 1.0}, {"copper": "bot", "t": 0.035}], "copper": [{"layer": "top", "net": "A", "path": [[0, 0], [100, 0]], "width": 1}], "vias": [], "parts": [], "widen": -0.03, "dc": {"terminals": [{"name": "S", "at": [0, 0], "layer": "top", "v": 1}, {"name": "L", "at": [100, 0], "layer": "top", "a": 1}]}});
+        assert!((ohms(thin, false) / 50.3 - 1.0).abs() < 0.01);
+    }
+
+    /// What a verdict on the drop may say, and copper that a glance would miss.
+    #[test]
+    fn no_verdict_beyond_what_was_worked_out() {
+        let two = |n: f64, w: f64| json!([{"layer":"top","rect":[0,0,5,5]}, {"layer":"top","rect":[5.0+n,0,10.0+n,5]}, {"layer":"top","path":[[4.9,2.5],[5.1+n,2.5]],"width":w}]);
+        let ask = |copper: Value, dc: Value| run(&board(copper, json!([]), dc), &|| false).unwrap();
+        let ends = |a: f64, most: f64| json!({"max_drop_mv": most, "terminals": [{"name":"S","at":[2,2],"layer":"top","v":1},{"name":"L","at":[9.4,2],"layer":"top","a":a}]});
+        // A neck shorter than half of the pads at its ends.
+        let t = ask(two(2.4, 0.15), ends(8.0, 100.0));
+        assert!(t.contains("8 A through 0.15 mm") && t.contains("widen it there") && t.contains("at most 100 mV: PASS"), "{t}");
+        // Between them the exact drop is 15.09 mV.
+        let sheet = json!([{"layer":"top","rect":[-250,-250,250,250]}]);
+        let far = |most: f64| { let mut d = super::tests::two(json!([-5,0]), json!([5,0]), json!(1)); d["terminals"][1]["a"] = json!(100); d["max_drop_mv"] = json!(most); ask(sheet.clone(), d) };
+        let drop: f64 = 1e5 * 10f64.acosh() / PI * SQUARE;
+        assert!(far(drop * 0.9999).contains("mV: too close to call: B at") && far(1.05 * drop).contains("PASS") && far(0.95 * drop).contains("FAIL, over at B"), "{}", far(drop));
+        // No load, and one that feeds in.
+        let mut none = ends(1.0, 1.0);
+        none["terminals"][1] = json!({"name":"L","at":[9.4,2],"layer":"top","v":0.99});
+        assert!(ask(two(2.4, 1.0), none).contains("at most 1 mV: nothing to check"));
+        let t = ask(two(2.4, 0.15), ends(-8.0, 1.0));
+        assert!(t.contains(" V, rise ") && t.contains("(a rise)"), "{t}");
+        assert!(analyze(&board(two(2.4, 1.0), json!([]), ends(1.0, -5.0)), &|| false).unwrap_err().contains("must be positive"));
+    }
+
+    /// A slot in a plane counts like one in a pour.
+    #[test]
+    fn cuts_in_planes_count() {
+        let mut ohm = [0.0; 2];
+        for (k, plane) in [true, false].into_iter().enumerate() {
+            let mut copper = vec![json!({"layer":"bot","net":"P","rect":[-1,-1,41,11]}), json!({"layer":"bot","cut":true,"rect":[19,-1,21,10.5]})];
+            if plane { copper.remove(0); }
+            let mut v = board(json!(copper), json!([]), json!({"board": [-1,-1,41,11], "terminals": [{"at":[2,5],"layer":"bot","v":0,"size":1},{"at":[38,5],"layer":"bot","a":1,"size":1}]}));
+            v["stackup"][2] = json!({"copper":"bot","plane":plane,"net":"P"});
+            ohm[k] = analyze(&v, &|| false).unwrap().ohms[0].2;
+        }
+        assert!((ohm[0] / ohm[1] - 1.0).abs() < 0.01 && ohm[0] > 4.0 * SQUARE, "{ohm:?}");
     }
 
     /// The board an agent would send: short text, all of it right side up.

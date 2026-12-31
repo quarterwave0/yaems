@@ -18,7 +18,7 @@ pub fn threads() -> usize {
 }
 
 /// A setting from the environment; empty is as good as not set.
-fn setting(name: &str) -> Option<String> {
+pub fn setting(name: &str) -> Option<String> {
     std::env::var(name).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
 }
 
@@ -36,6 +36,9 @@ pub fn gpu_wanted() -> Option<bool> {
 pub fn limit() -> Result<(), String> {
     if let Some(v) = setting("YAEMS_MEMORY").filter(|v| !v.parse::<f64>().is_ok_and(|n| n > 0.0)) {
         return Err(format!("YAEMS_MEMORY is \"{v}\"; give the GB that may be used as a plain number, like 4"));
+    }
+    if let Some(v) = setting("YAEMS_CACHE_MB").filter(|v| v.parse::<u64>().is_err()) {
+        return Err(format!("YAEMS_CACHE_MB is \"{v}\"; give the MB that results may take on disk as a whole number, like 1000"));
     }
     if gpu_wanted().is_none() {
         return Err("YAEMS_GPU is 0 to do without the GPU, or 1".into());
@@ -68,6 +71,12 @@ pub fn memory() -> f64 {
     free().map_or(most, |f| most.min(0.7 * f))
 }
 
+/// Whether YAEMS_MEMORY is what limits that, and not what is free.
+pub fn capped() -> bool {
+    let most = setting("YAEMS_MEMORY").and_then(|n| n.parse().ok()).filter(|n| *n > 0.0);
+    most.is_some_and(|m: f64| free().is_none_or(|f| m <= 0.7 * f))
+}
+
 /// GB that anything may take however little memory is free.
 pub const ALWAYS: f64 = 0.5;
 
@@ -86,19 +95,21 @@ impl Drop for Room {
 }
 
 /// Set aside `gb` of memory. Calls run side by side, and each may fit alone but not all together, so
-/// this waits for others to finish, at most until `late`. Err with the GB there are if it never fits.
+/// this waits for others to finish, at most until `late`. Err with the GB there are if it does not fit
+/// even alone, and without if it was late.
 /// Must not be called from several threads of one call, which would wait for each other.
-pub fn reserve(gb: f64, late: &dyn Fn() -> bool) -> Result<Room, f64> {
+pub fn reserve(gb: f64, late: &dyn Fn() -> bool) -> Result<Room, Option<f64>> {
     let mut taken = TAKEN.lock().unwrap();
     loop {
         // What others have filled is no longer free either, so this is on the safe side.
         let has = memory();
+        let alone = *taken < 1e-9;
         if *taken + gb <= has.max(ALWAYS) {
             *taken += gb;
             return Ok(Room(gb));
         }
-        if *taken < 1e-9 || late() {
-            return Err(has);
+        if alone || late() {
+            return Err(alone.then_some(has));
         }
         taken = GIVEN_BACK.wait_timeout(taken, Duration::from_millis(200)).unwrap().0;
     }
@@ -141,6 +152,33 @@ fn free() -> Option<f64> {
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn free() -> Option<f64> {
     None
+}
+
+/// At most this many pieces of work go side by side: more finish hardly sooner.
+const ABREAST: usize = 4;
+
+/// Do this for each, as many side by side as fit in memory with about `gb` each: what waits for memory
+/// already holds some. Should one need more after all, it takes turns by `reserve`. Each has a thread
+/// of its own, as separate calls have: one of rayon's that waits may hold up the very work it waits for.
+pub fn side_by_side<T: Sync, R: Send>(list: &[T], gb: f64, one: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let fit = (memory().max(ALWAYS) / gb) as usize;
+    let most = ABREAST.min(threads() / 2).min(fit).max(1);
+    // Threads set aside for this call are shared out. Else all draw on the same.
+    let own = rayon::current_thread_index().is_some();
+    let (gpu, one) = (gpu_allowed(), &one);
+    let mut out = vec![];
+    for l in list.chunks(most) {
+        if let [x] = l {
+            out.push(one(x));
+            continue;
+        }
+        let share = own.then(|| (threads() / l.len()).max(1));
+        out.extend(std::thread::scope(|s| {
+            let all: Vec<_> = l.iter().map(|x| s.spawn(move || within(share, gpu, || one(x)))).collect();
+            all.into_iter().map(|t| t.join().unwrap_or_else(|e| std::panic::resume_unwind(e)).expect("a share of the threads")).collect::<Vec<R>>()
+        }));
+    }
+    out
 }
 
 thread_local! {
@@ -205,7 +243,30 @@ mod tests {
             }
         });
         assert_eq!(most.load(SeqCst), 1);
-        assert!(reserve(1e9, &|| true).is_err());
+        // Waits for other tests first, as only alone it is known never to fit.
+        assert!(reserve(1e9, &|| false).is_err_and(|has| has.is_some()));
+        // Late is not too large: it would have fitted alone.
+        let _other = reserve(0.7 * ALWAYS.max(memory()), &|| false).unwrap_or_else(|_| panic!("fits alone"));
+        assert!(reserve(0.7 * ALWAYS.max(memory()), &|| true).is_err_and(|has| has.is_none()));
+    }
+
+    /// Each needs more than half the memory and works on many threads while the others wait for it.
+    #[test]
+    fn side_by_side_they_wait_for_memory_and_keep_to_their_share() {
+        use rayon::prelude::*;
+        let list: Vec<usize> = (0..10).collect();
+        for (most, gpu) in [(None, true), (Some(4), true), (None, false), (Some(1), false)] {
+            let all = within(most, gpu, || {
+                let n = threads();
+                // Said to need little, so that they start together all the same.
+                side_by_side(&list, 1e-3, |i| {
+                    let _room = reserve(0.7 * ALWAYS.max(memory()), &|| false).unwrap_or_else(|_| panic!("fits alone"));
+                    let sum: usize = (0..64usize).into_par_iter().map(|k| { std::thread::sleep(Duration::from_micros(100)); k * usize::from(gpu_allowed() == gpu) }).sum();
+                    (*i, sum, threads() <= n)
+                })
+            });
+            assert_eq!(all.unwrap(), list.iter().map(|i| (*i, 2016, true)).collect::<Vec<_>>());
+        }
     }
 
     /// Work for one call, picked up by a thread that waits in another, once went by the other's time.

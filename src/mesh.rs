@@ -1624,7 +1624,7 @@ impl Sheet {
                 let [Some(a), Some(b)] = [w[0], w[1]].map(|t| self.node.get(&key(s.at(t))).copied()) else { continue };
                 let Some(q) = first.get(&(a.min(b), a.max(b))) else { continue };
                 if *home.entry(root(&mut up, *q)).or_insert(s.island) != s.island {
-                    return Err(format!("two pieces of copper near ({:.3}, {:.3}) are too close to tell apart in the mesh; let them overlap if they belong together, or leave at least 0.01 mm between them", s.a[0], s.a[1]));
+                    return Err(format!("two pieces of copper near ({:.3}, {:.3}) mm are too close to tell apart in the mesh; let them overlap if they belong together, or leave at least 0.01 mm between them", s.a[0], s.a[1]));
                 }
             }
         }
@@ -1904,7 +1904,7 @@ fn landing(d: &Design, drawn: &mut Drawn, layer: usize, at: P2) -> Result<(P2, P
     }
     match best {
         Some((r, a, b)) if r < 0.02 => Ok((a, b)),
-        _ => Err(format!("nothing to connect to at ({:.3}, {:.3})", at[0], at[1])),
+        _ => Err(format!("nothing to connect to at {}", d.unit.at(at))),
     }
 }
 
@@ -1912,7 +1912,7 @@ fn landing(d: &Design, drawn: &mut Drawn, layer: usize, at: P2) -> Result<(P2, P
 fn bridge(d: &Design, drawn: &mut Drawn, layer: usize, from: P2, to: P2, room: f64) -> Result<(Vec<P2>, [P2; 2]), String> {
     let (len, dir) = (dist(from, to), sub(to, from));
     if len < 0.02 {
-        return Err("from and to must be at least 0.02 mm apart".into());
+        return Err(format!("from and to must be at least {} apart", d.unit.len(0.02)));
     }
     let dir = [dir[0] / len, dir[1] / len];
     let n = [-dir[1], dir[0]];
@@ -2272,7 +2272,7 @@ pub fn build(d: &Design, r: &Region, set: &Settings, seeds: &[usize]) -> Result<
             continue;
         }
         if v.drill < 0.02 {
-            return Err(format!("via at ({:.3}, {:.3}): a drill of {} mm is no hole; give the real one, or leave the via out", v.at[0], v.at[1], v.drill));
+            return Err(format!("via at {}: a drill of {} is no hole; give the real one, or leave the via out", d.unit.at(v.at), d.unit.len(v.drill)));
         }
         let rad = v.drill / 2.0;
         let on = |s: &Sheet| s.layer >= v.span.0 && s.layer <= v.span.1;
@@ -2350,7 +2350,7 @@ pub fn build(d: &Design, r: &Region, set: &Settings, seeds: &[usize]) -> Result<
             let barrel = |m: P2| d.vias.iter().any(|v| dist(v.at, m) < 0.6 * v.drill);
             let bare = pts.windows(2).map(|w| along([0.5 * (w[0][0] + w[1][0]), 0.5 * (w[0][1] + w[1][1])], inward, 0.01)).find(|m| s.under(*m).is_none() && !barrel(*m));
             if let Some(m) = bare {
-                return Err(format!("port {}: its ref {} has no copper under the trace end at ({:.3}, {:.3}); a port needs ground below its whole width", p.id, d.stack.name(back), m[0], m[1]));
+                return Err(format!("port {}: its ref {} has no copper under the trace end at {}; a port needs ground below its whole width", p.id, d.stack.name(back), d.unit.at(m)));
             }
             // Where ground ends level with the port, the wall stands on its edge. Nodes of that edge's own
             // would cut the wall's cells in two.
@@ -2499,13 +2499,13 @@ pub fn build(d: &Design, r: &Region, set: &Settings, seeds: &[usize]) -> Result<
             let reach = |s: &Sheet| foot.iter().filter(|m| s.under(**m).is_some()).count();
             let net = |layer: usize, m: P2| d.shapes.iter().rev().find(|c| c.layer == layer && !c.cut && c.pour.is_none() && (inside(&c.outline.polygon(), m) || crate::design::edge_distance(&c.outline.polygon(), m) < 0.02)).and_then(|c| c.net.as_deref());
             if let Some(n) = net(port.layer, port.at).filter(|n| net(back, port.at) == Some(*n)) {
-                return Err(format!("port {}: on its ref {} there is copper of its own net {n} below it, at ({:.3}, {:.3}), and no ground; move the port to a trace end that has ground below, or use to for a ground point on the same layer", port.id, d.stack.name(back), port.at[0], port.at[1]));
+                return Err(format!("port {}: on its ref {} there is copper of its own net {n} below it, at {}, and no ground; move the port to a trace end that has ground below, or use to for a ground point on the same layer", port.id, d.stack.name(back), d.unit.at(port.at)));
             }
             if let Some(s) = sheets.iter().find(|s| s.layer == back && reach(s) < foot.len()) {
-                return Err(format!("port {}: its ref {} has copper under only a part of the trace end, near ({:.3}, {:.3}); a port needs ground below its whole width", port.id, d.stack.name(s.layer), p[0], p[1]));
+                return Err(format!("port {}: its ref {} has copper under only a part of the trace end, near {}; a port needs ground below its whole width", port.id, d.stack.name(s.layer), d.unit.at(p)));
             }
         }
-        return Err(format!("could not join the copper at ({:.3}, {:.3}) to the via or port there; move it slightly or simplify the copper around it", p[0], p[1]));
+        return Err(format!("could not join the copper at {} to the via or port there; move it slightly or simplify the copper around it", d.unit.at(p)));
     }
     let mut edges: Vec<_> = meet.into_iter().collect();
     edges.sort_by_key(|e| e.0);
@@ -2547,11 +2547,11 @@ pub fn build(d: &Design, r: &Region, set: &Settings, seeds: &[usize]) -> Result<
     let coplanar = (0..d.ports.len()).filter(|p| matches!(d.ports[*p].back, Return::Point(_)));
     for ((sheet, line, _), (what, on)) in gaps.iter().zip(&bridges).zip(mesh.parts.iter().chain(coplanar.map(|p| &mesh.ports[p]))).map(|((g, b), on)| (g, (&b.0, on))) {
         if *sheet != usize::MAX && on.is_empty() {
-            return Err(format!("{what}: could not connect it at ({:.3}, {:.3}); check that copper ends on both sides of its gap", line[0][0], line[0][1]));
+            return Err(format!("{what}: could not connect it at {}; check that copper ends on both sides of its gap", d.unit.at(line[0])));
         }
     }
     if let Some((a, b)) = joined(d, r, &mesh, !set.thrift)? {
-        return Err(format!("the mesh joins copper at ({:.3}, {:.3}) and ({:.3}, {:.3}) that is apart, a fault of this program; a slightly different to_ghz or fidelity should get around it", a[0], a[1], b[0], b[1]));
+        return Err(format!("the mesh joins copper at {} and {} that is apart, a fault of this program; a slightly different to_ghz or fidelity should get around it", d.unit.at(a), d.unit.at(b)));
     }
     Ok(mesh)
 }
