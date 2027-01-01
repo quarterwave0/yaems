@@ -39,7 +39,9 @@ jobs:
         run: cargo clippy --release --locked --all-targets -- -D warnings
       - run: cargo test --release --locked
       - run: cargo build --release --locked
-      - name: KiCad import
+      - name: KiCad and tscircuit import
         run: |
           ${{ matrix.python }} tests/kicad/test.py target/release/yaems
           ${{ matrix.python }} tests/kicad/odd.py target/release/yaems
+          ${{ matrix.python }} tests/tscircuit/test.py target/release/yaems
+          ${{ matrix.python }} tests/tscircuit/odd.py target/release/yaems

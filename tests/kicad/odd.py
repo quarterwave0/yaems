@@ -118,6 +118,31 @@ def zone_with_a_hole_is_no_plane():
 
 
 @test
+def hatched_zone_keeps_its_openings():
+    # KiCad joins holes to the outline by seams: one row of openings is under the trace, the others are far off.
+    seams = [(0, 0), (20, 0), (20, 10), (0, 10)]
+    for y in (9, 5, 1):
+        for x in range(2, 19):
+            seams += [(0, y), (x, y), (x, y + 0.3), (x + 0.6, y + 0.3), (x + 0.6, y - 0.3), (x, y - 0.3), (x, y), (0, y)]
+    filled = "(pts " + " ".join(f"(xy {x} {y})" for x, y in seams) + ")"
+    hatched = zone("GND", "B.Cu", fill=[]).replace("(fill yes)", "(fill yes (mode hatch))")
+    d, said = run(board(ENDS, hatched[:-1] + f'(filled_polygon (layer "B.Cu") {filled}))'))
+    cuts = [s["poly"] for s in on(d, "B.Cu", cut=True) if "poly" in s and len(s["poly"]) < 6]
+    assert "B.Cu" not in planes(d) and len(cuts) == 17 and "17 openings" in said, said
+    d, said = run(board(ENDS, hatched[:-1] + f'(filled_polygon (layer "B.Cu") {filled}))'), "--plane", "B.Cu")
+    assert planes(d) == {"B.Cu": "GND"} and "openings" not in said, said
+
+
+@test
+def stackup_of_the_fab():
+    with tempfile.TemporaryDirectory() as tmp:
+        fab = os.path.join(tmp, "fab.json")
+        json.dump({"stackup": [{"copper": "L1", "t": 0.05}, {"er": 3.66, "tand": 0.004, "h": 0.51}, {"copper": "L2", "plane": True, "net": "X"}]}, open(fab, "w"))
+        d, said = run(board(ENDS, zone("GND", "B.Cu")), "--stackup", fab)
+    assert d["stackup"] == [{"copper": "F.Cu", "t": 0.05}, {"er": 3.66, "tand": 0.004, "h": 0.51}, {"copper": "B.Cu", "plane": True, "net": "GND"}] and "NO STACKUP" not in said, said
+
+
+@test
 def board_ends_before_its_zones():
     p = [(0, 0), (20, 0), (20, 7), (12, 7), (12, 10), (0, 10)]
     corner = "".join(f"(gr_line (start {a[0]} {a[1]}) (end {b[0]} {b[1]}) (layer Edge.Cuts))" for a, b in zip(p, p[1:] + p[:1]))

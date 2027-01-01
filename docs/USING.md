@@ -1,6 +1,6 @@
 # Using YAEMS
 
-Installing without npm, the tools, the limits, KiCad boards, bug reports, and how far off the results are.
+Installing without npm, the tools, the limits, KiCad and tscircuit boards, bug reports, and how far off the results are.
 
 ## Quick start
 
@@ -104,9 +104,39 @@ python3 importers/kicad.py board.kicad_pcb RF_IN ANT --band 2,3 -o rf.json
 ./yaems simulate rf.json
 ```
 
-It prints every guess it made, such as which pads became ports. `--band` is the sweep in GHz; without it, `simulate` has to be given one. For an antenna near the board edge add `--plane none`.
+It prints every guess it made, such as which pads became ports. `--band` is the sweep in GHz; without it, `simulate` has to be given one. For an antenna near the board edge add `--plane none --margin 200`, which keeps all of the ground.
+
+Most board files do not say what laminate the fab uses. Write it down once, and give it to every import with `--stackup fab.json`:
+
+```
+[{"copper": "F.Cu", "t": 0.035}, {"er": 4.4, "tand": 0.016, "h": 0.21}, {"copper": "B.Cu", "t": 0.035}]
+```
+
+Layers count from top to bottom, whatever they are called, so the same file works for KiCad and tscircuit boards, and as `stackup` of the `line` tool. Any YAEMS design with the right stackup does as well.
 
 It is a separate script on purpose: YAEMS itself knows no EDA suite, and any other tool can write the same JSON.
+
+## From a tscircuit board
+
+`importers/tscircuit.py` does the same with the Circuit JSON that tscircuit makes of a board, and takes the same options. It needs Python and `kicad.py` beside it.
+
+```
+tsci export board.tsx -o board.circuit.json
+python3 importers/tscircuit.py board.circuit.json
+python3 importers/tscircuit.py board.circuit.json "J1.pin1" net.ANT --band 2,3 -o rf.json
+./yaems simulate rf.json
+```
+
+Call nets as in your code: `net.ANT`, or any pad on the net, such as `J1.pin1`, `U1.SCK` or `".J1 > .pin1"`. In blocks that are used twice, it is `A.J1.pin1`.
+
+- **Laminate.** tscircuit code sets the thickness of a board and whether it is FR-4, FR-1 or flex, but not its permittivity or the height of each layer. Without `--stackup` the importer guesses, and says so. Give the one of your fab before you trust an impedance.
+- **Matching parts.** Name the nets on both sides of a series part, `RF_CHIP ANT`, and it becomes a part of the design. With only one of them, the design ends at the part.
+- **Antennas.** Add `--plane none --margin 200`, since an antenna uses all of the ground. Printed copper more than 6 mm long that is made as a pad gets no port; if the output names a port at the feed of the antenna all the same, say where the signal comes from with `--ports U1.RF`.
+- **Voltage drop.** `--pads` prints where each pad lies in the design, which is what `yaems dc` wants to know. Name the supply net; ground comes along. `--plane none --margin 200` keeps the whole way of the current.
+- **Pours** keep the exact shape that tscircuit gave them. Hatched ones keep their openings near the nets you chose, and are solid further off.
+- **Errors** that tscircuit found on the board are passed on. A trace that it could not route is missing in the design, too.
+- **Values.** Write `4.7k` and `2.7nH` in your code: tscircuit itself reads `4k7` as 4 kΩ and `2n7` as 2 nH, and says nothing.
+- **Versions.** Tested with boards from tscircuit 0.0.3398. Export older boards again: a file of September 2025 (0.0.673) has lost the unit of its inductors, and no one can tell 2.7 nH from 2.7 µH there. Such inductors are left out, and the output says so.
 
 ## Tell us what went wrong
 

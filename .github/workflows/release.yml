@@ -37,6 +37,8 @@ jobs:
           $bin dc examples/rail.json
           ${{ runner.os == 'Windows' && 'python' || 'python3' }} tests/kicad/test.py $bin
           ${{ runner.os == 'Windows' && 'python' || 'python3' }} tests/kicad/odd.py $bin
+          ${{ runner.os == 'Windows' && 'python' || 'python3' }} tests/tscircuit/test.py $bin
+          ${{ runner.os == 'Windows' && 'python' || 'python3' }} tests/tscircuit/odd.py $bin
       - name: Pack
         run: |
           # Laid out as in the repository, so that the paths in the README and docs hold.
@@ -44,7 +46,7 @@ jobs:
           cp target/${{ matrix.target }}/release/yaems* README.md LICENSE yaems-${{ matrix.name }}/
           cp docs/FORMAT.md docs/GUIDE.md docs/USING.md yaems-${{ matrix.name }}/docs/
           cp docs/img/* yaems-${{ matrix.name }}/docs/img/
-          cp importers/kicad.py yaems-${{ matrix.name }}/importers/
+          cp importers/*.py yaems-${{ matrix.name }}/importers/
           rm -f yaems-${{ matrix.name }}/*.{d,pdb}
           ${{ runner.os == 'Windows' && 'python' || 'python3' }} .github/notices.py ${{ matrix.target }} > yaems-${{ matrix.name }}/THIRD_PARTY.txt
           cp -r examples yaems-${{ matrix.name }}/
