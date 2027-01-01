@@ -82,20 +82,42 @@ struct LineSpec {
     min: Option<f64>,
 }
 
-fn load_stackup(v: &Value, scale: f64) -> Result<(Stack, String), String> {
-    let (value, scale) = match v {
-        Value::String(s) if store::is_id(s, 's') => (store::get(s)?, None),
-        Value::String(path) => {
-            let d = design::read(path)?;
-            let scale = design::scale_of(&d)?;
-            (d.get("stackup").cloned().unwrap_or(d), Some(scale))
+/// The layers behind a handle or in a file, and the scale of their lengths.
+fn kept_stackup(at: &str) -> Result<(Value, f64), String> {
+    if store::is_id(at, 's') {
+        let v = store::get(at)?;
+        return Ok((v["layers"].clone(), v["scale"].as_f64().unwrap_or(1.0)));
+    }
+    let d = design::read(at).map_err(|e| format!("stackup: {e}"))?;
+    let scale = design::scale_of(&d)?;
+    Ok((d.get("stackup").cloned().unwrap_or(d), scale))
+}
+
+/// Puts the layers into a design that only names their file or handle, so that it holds all it takes to repeat it.
+/// A file is looked for beside that of the design first.
+pub fn fill_stackup(design: &mut Value, home: Option<&str>) -> Result<(), String> {
+    let Some(Value::String(at)) = design.get("stackup") else { return Ok(()) };
+    let beside = home.and_then(|h| std::path::Path::new(h).parent()).map(|p| p.join(at)).filter(|p| p.is_file());
+    let (mut layers, scale) = kept_stackup(beside.as_deref().and_then(|p| p.to_str()).unwrap_or(at))?;
+    let by = scale / design::scale_of(design)?;
+    if by != 1.0 {
+        for l in layers.as_array_mut().into_iter().flatten() {
+            for k in ["t", "h"] {
+                if let Some(v) = l.get(k).and_then(Value::as_f64) {
+                    l[k] = json!(v * by);
+                }
+            }
         }
-        v => (v.clone(), Some(scale)),
-    };
-    // Handles carry their own units.
-    let (layers, scale) = match scale {
-        Some(s) => (value, s),
-        None => (value["layers"].clone(), value["scale"].as_f64().unwrap_or(1.0)),
+    }
+    design["stackup"] = layers;
+    Ok(())
+}
+
+fn load_stackup(v: &Value, scale: f64) -> Result<(Stack, String), String> {
+    // Handles and files carry their own units.
+    let (layers, scale) = match v {
+        Value::String(at) => kept_stackup(at)?,
+        v => (v.clone(), scale),
     };
     let stack = Stack::parse(&layers, scale)?;
     Ok((stack, store::put('s', &json!({"layers": layers, "scale": scale}))))
@@ -324,6 +346,7 @@ impl Loaded {
         if !json.is_object() {
             return Err("a design is a JSON object".into());
         }
+        fill_stackup(&mut json, v.as_str())?;
         let mut take = |k: &str| json.as_object_mut().and_then(|o| o.remove(k)).unwrap_or(json!([]));
         let goals = serde_json::from_value(take("goals")).map_err(|e: serde_json::Error| args::explain("goals", &e.to_string()))?;
         let pairs = serde_json::from_value(take("pairs")).map_err(|e: serde_json::Error| args::explain("pairs", &e.to_string()))?;
@@ -1565,6 +1588,29 @@ pub fn num(v: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One file with the stackup of a fab, in units of its own, serves every design, and is stored with each.
+    #[test]
+    fn stackup_from_a_file_or_handle() {
+        let dir = std::env::temp_dir().join(format!("yaems-stackup-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mil = json!({"units": "mil", "stackup": [{"copper": "top", "t": 1.4, "rough_um": 2}, {"er": 4.1, "h": 10}, {"copper": "gnd", "plane": true}]});
+        std::fs::write(dir.join("fab.json"), mil.to_string()).unwrap();
+        let board = json!({"stackup": "fab.json", "copper": [{"layer": "top", "path": [[0, 0], [9, 0]], "width": 0.5}], "ports": [{"id": 1, "at": [0, 0], "layer": "top", "ref": "gnd"}]});
+        std::fs::write(dir.join("board.json"), board.to_string()).unwrap();
+        let full = bare(&json!(dir.join("board.json"))).unwrap();
+        let near = |k: usize, f: &str, v: f64| assert!((full["stackup"][k][f].as_f64().unwrap() - v).abs() < 1e-9, "{full}");
+        near(0, "t", 0.03556);
+        near(0, "rough_um", 2.0);
+        near(1, "h", 0.254);
+        let (_, handle) = load_stackup(&json!(dir.join("fab.json")), 1.0).unwrap();
+        let mut other = board.clone();
+        other["stackup"] = json!(handle);
+        assert_eq!(bare(&other).unwrap(), full);
+        other["stackup"] = json!("no such file.json");
+        assert!(bare(&other).unwrap_err().starts_with("stackup: cannot read"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     /// Agents took margins for values, lost the band between calls and did not notice params without
     /// effect.

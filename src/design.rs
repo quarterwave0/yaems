@@ -1217,7 +1217,8 @@ fn spacing(a: &[Vec<P2>], b: &[Vec<P2>]) -> f64 {
 pub fn check(path: &str, as_json: bool) -> Result<String, String> {
     let given = read(path)?;
     // Or arguments for a tool, with the design inside.
-    let call = if given.get("copper").is_none() && given.get("design").is_some() { given } else { json!({"design": given}) };
+    let mut call = if given.get("copper").is_none() && given.get("design").is_some() { given } else { json!({"design": given}) };
+    crate::tools::fill_stackup(&mut call["design"], Some(path))?;
     let v = crate::tools::bare(&call["design"])?;
     let d = Design::parse(&v)?;
     if as_json && !d.made.is_empty() {

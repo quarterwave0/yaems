@@ -112,7 +112,7 @@ Most board files do not say what laminate the fab uses. Write it down once, and 
 [{"copper": "F.Cu", "t": 0.035}, {"er": 4.4, "tand": 0.016, "h": 0.21}, {"copper": "B.Cu", "t": 0.035}]
 ```
 
-Layers count from top to bottom, whatever they are called, so the same file works for KiCad and tscircuit boards, and as `stackup` of the `line` tool. Any YAEMS design with the right stackup does as well.
+Layers count from top to bottom, whatever they are called, so the same file works for KiCad and tscircuit boards. Designs made by hand and the `line` tool take it as well: `"stackup": "fab.json"`, if the layers have the names used there. Any YAEMS design with the right stackup does as well.
 
 It is a separate script on purpose: YAEMS itself knows no EDA suite, and any other tool can write the same JSON.
 

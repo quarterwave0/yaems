@@ -23,7 +23,7 @@ Coordinates and sizes of copper, vias, parts and ports, part values and `widen` 
 }
 ```
 
-**stackup**: top to bottom. Copper: `copper` (name), `t` (default 0.035 mm), `plane` (true = solid infinite ground, costs nothing to simulate; do not also draw it), `net` of a plane (default GND), `rough_um` (RMS). Dielectric: `er`, `h`, optional `tand`, `at_ghz`, `mask`. A mask layer goes outside the copper (first or last in the list) and coats it conformally: `h` over both laminate and copper.
+**stackup**: the layers from top to bottom, or `"fab.json"`, a file that holds this list or a design with it, or a handle `s_...`. A file saves repeating the stackup of your fab in every design; it is looked for beside the design, then in the current folder. Copper: `copper` (name), `t` (default 0.035 mm), `plane` (true = solid infinite ground, costs nothing to simulate; do not also draw it), `net` of a plane (default GND), `rough_um` (RMS). Dielectric: `er`, `h`, optional `tand`, `at_ghz`, `mask`. A mask layer goes outside the copper (first or last in the list) and coats it conformally: `h` over both laminate and copper.
 
 **copper**: each entry has `layer` (a name or a list of names), usually a `net`, and exactly one of
 - `path` (points) with `width`: square ends exactly at the end points, sharp mitred corners (chamfer a bend with an extra point)
@@ -85,7 +85,7 @@ Touching shapes on one layer connect. Different nets touching is an error, excep
 - Reports how each goal's margin changes with +1% of each param, and with -1% where that is not simply the opposite, as at an optimum where both lose. That also serves as a tolerance check. Boards that are slow to simulate take one run per param first; tune those with `sketch`, then confirm.
 
 **line**
-- `stackup` (layers, a path to a design, or a handle `s_...`), `f_ghz`, and `units`, which holds for all lengths of the call.
+- `stackup` (as in a design), `f_ghz`, and `units`, which holds for all lengths of the call.
 - `lines`: each has `layer` (not a plane), `w` and an optional `name`; `s` makes it a pair, `gap` adds coplanar ground on both sides, `ref` names other planes than the nearest, `len` adds total loss, delay and crosstalk.
 - To design, give `z0`, or `zdiff` for a pair, and set one of `w`, `s`, `gap` to `"?"`. With all dimensions given the target is ignored. `min`: smallest dimension to consider, default 0.05 mm.
 

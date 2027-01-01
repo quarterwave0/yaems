@@ -1400,6 +1400,11 @@ def fab_stack(b, path):
     # Other names are fine, as the order counts, but not the same ones in another order.
     if any(n in b.copper and n != m for n, m in zip(there, b.copper)):
         raise SystemExit(f"--stackup {path} has the copper layers {', '.join(there)}, but the board has {', '.join(b.copper)}, from top to bottom")
+    unit = d.get("units", "mm") if isinstance(d, dict) else "mm"
+    scale = {"mm": 1, "mil": 0.0254, "um": 1e-3, "in": 25.4}.get(unit)
+    if not scale:
+        raise SystemExit(f"--stackup {path}: units is {unit}; use mm, mil, um or in")
+    layers = [{k: round(v * scale, 6) if k in ("h", "t") else v for k, v in l.items()} for l in layers]
     thick = lambda ls: sum(l.get("h", l.get("t", 0.035) if "copper" in l else 0) for l in ls)
     if abs(thick(layers) - thick(b.stack)) > 0.1 * thick(b.stack):
         b.notes.append(f"{path} IS {thick(layers):.2f} mm THICK, but the board file says {thick(b.stack):.2f} mm: took {path}. Is it the one for this board?")
