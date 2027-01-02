@@ -39,6 +39,9 @@ fn legacy_client() {
     assert_eq!(s.ask("tools/list", json!({}))["error"]["code"], -32602);
     let r = s.ask("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}));
     assert_eq!(r["result"]["protocolVersion"], "2025-06-18");
+    // Claude Code cuts it off at 2 KB. The command in it must be one that works.
+    let guide = r["result"]["instructions"].as_str().unwrap();
+    assert!(guide.len() < 2000 && guide.contains("tscircuit") && guide.contains(env!("CARGO_BIN_EXE_yaems")) && !guide.contains('{'), "{guide}");
     assert_eq!(s.ask("ping", json!({}))["result"], json!({}));
     writeln!(s.1, "{}", json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).unwrap();
     let r = s.ask("tools/list", json!({}));

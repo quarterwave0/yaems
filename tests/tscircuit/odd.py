@@ -226,8 +226,9 @@ def parts_and_their_values():
     halves = part("J1", [("S", -6, 0, RECT)]) + part("J2", [("T", 6, 0, RECT)]) + [trace("S", (-6, 0), (-0.6, 0)), trace("T", (0.6, 0), (6, 0))]
     for kind, value, want in (("resistor", dict(resistance=4700), {"r": 4700}), ("capacitor", dict(capacitance=2.2e-12), {"c_pf": 2.2}), ("inductor", dict(inductance=2.7e-9), {"l_nh": 2.7}), ("resistor", dict(resistance="1k"), {"r": 1000})):
         # Its name says nothing about it.
-        d, said = run(board(NETS, net("T"), halves, part("MATCH", two("S", "T"), "simple_" + kind, **value), BOTTOM), nets=("S", "T"))
-        assert len(d["parts"]) == 1 and want.items() <= d["parts"][0].items() and len(d["ports"]) == 2, said
+        d, said = run(board(NETS, net("T"), halves, part("3.MATCH", two("S", "T"), "simple_" + kind, **value), BOTTOM), nets=("S", "T"))
+        (kind, value), = want.items()
+        assert len(d["parts"]) == 1 and d["parts"][0][kind] == "_3_MATCH" and d["params"] == {"_3_MATCH": value} and len(d["ports"]) == 2, said
     d, said = run(board(NETS, net("T"), halves, part("R1", two("S", "T"), "simple_resistor", fit=False, resistance=50), BOTTOM), nets=("S", "T"))
     assert "parts" not in d and "R1 (50) is not fitted" in said, said
 

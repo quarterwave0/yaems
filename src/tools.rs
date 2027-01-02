@@ -17,7 +17,43 @@ mod fab;
 
 pub type ToolResult = Result<String, String>;
 
-pub const INSTRUCTIONS: &str = "RF solver for PCBs, and dc for voltage drop in power copper. Lengths are mm unless units says otherwise. Results give a handle (s_...) that replaces the stackup in later calls. simulate returns a design handle (d_...) and a result handle (r_...): to change a design send its handle with set; goals and pairs stay with the handle. If goals fail, optimize tunes the params you name.";
+/// What an agent is told on connecting. Claude Code cuts this off at 2 KB, so the first lines matter most.
+const GUIDE: &str = "\
+RF simulator for PCBs: flat copper on stacked layers, joined by vias. line: trace width and impedance. simulate: S-parameters, antennas. optimize: tunes params. query: details of a result. dc: voltage drop.
+
+KiCad or tscircuit board: do not copy its layout by hand, import it. The program is also a command; in a shell write {yaems} where it says yaems:
+  yaems import board.kicad_pcb
+lists the nets, and
+  yaems import board.kicad_pcb RF_IN ANT --band 2,3 -o rf.json
+writes the copper, ports, R, L and C of two of them as a design to simulate, in which L1 is a param with the value of L1. Name the nets on both sides of a series part. For tscircuit, import the file that `tsci export board.tsx -o board.circuit.json` makes. Read the guesses it prints. The board stays as it is: put what you find into its source, and import again to check.
+
+New layout: first run yaems format, the guide to designs. Give sizes names in params, so that set and optimize can change them, and state goals with limits.
+
+Stackup: results depend on it, so use that of the fab and say so if you had to guess. Keep it in one file: \"stackup\": \"/full/path/fab.json\" in designs and line, --stackup fab.json in an import.
+
+Steps: simulate with goals; then send the handle d_... with set, not the design again. A list in set compares versions. If goals fail, optimize the few params that matter. Before boards are ordered, simulate with fidelity signoff and vary_fab.
+
+Lengths are mm, files need full paths. Read the warnings and pass on what matters. Laminate has no edge here, so antennas at a board edge really resonate 2 to 3% higher. R, L and C are ideal. Connectors, enclosures, wires, chip antennas and active parts cannot be modelled: say so.";
+
+/// `GUIDE` with the command that starts this very program.
+pub fn instructions() -> String {
+    let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    GUIDE.replace("{yaems}", &command(&exe))
+}
+
+/// How to start the program at this path in a shell.
+fn command(exe: &str) -> String {
+    if exe.is_empty() {
+        "yaems".into()
+    } else if exe.split(['/', '\\']).any(|d| d == "node_modules") {
+        // npx keeps it in a folder that no one would recognize, and may clear it.
+        concat!("npx -y @remdemango/yaems@", env!("CARGO_PKG_VERSION")).into()
+    } else if exe.contains(|c: char| !c.is_alphanumeric() && !"/\\:._-".contains(c)) {
+        format!("\"{exe}\"")
+    } else {
+        exe.into()
+    }
+}
 
 pub fn list() -> Value {
     serde_json::from_str(include_str!("../schema/tools.json")).expect("schema/tools.json is valid")
@@ -1071,7 +1107,7 @@ fn variants(l: &Loaded, a: &SimArgs, sets: &[Map<String, Value>], max_s: f64, st
                 }
             })
         });
-        format!("\n{}{}", what.join(" "), line.unwrap_or_else(|e| format!(" FAILED: {e}")))
+        format!("\n{}{}", what.join(" "), line.unwrap_or_else(|e| format!(" NOT SIMULATED: {e}")))
     };
     // The first shows how large they are.
     let first = one(&sets[0], a);
@@ -1083,7 +1119,7 @@ fn variants(l: &Loaded, a: &SimArgs, sets: &[Map<String, Value>], max_s: f64, st
         return Err("cancelled".into());
     }
     out += &lines.concat();
-    let failed = std::iter::once(&first).chain(&lines).filter(|l| l.contains(" FAILED: ")).count();
+    let failed = std::iter::once(&first).chain(&lines).filter(|l| l.contains(" NOT SIMULATED: ")).count();
     let mut notes = notes.into_inner().unwrap();
     notes.sort();
     for (n, mut who) in notes {
@@ -1642,6 +1678,17 @@ pub fn num(v: f64) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn command_for_every_install() {
+        assert_eq!(command("/opt/yaems-linux-x64/yaems"), "/opt/yaems-linux-x64/yaems");
+        assert_eq!(command("C:\\My Tools\\yaems.exe"), "\"C:\\My Tools\\yaems.exe\"");
+        let npx = format!("npx -y @remdemango/yaems@{}", env!("CARGO_PKG_VERSION"));
+        assert_eq!(command("/home/me/.npm/_npx/ab12/node_modules/yaems-linux-x64/yaems"), npx);
+        assert_eq!(command("C:\\npm\\node_modules\\yaems-win32-x64\\yaems.exe"), npx);
+        // With room for long paths.
+        assert!(GUIDE.len() < 1850, "{}", GUIDE.len());
+    }
+
     /// One file with the stackup of a fab, in units of its own, serves every design, and is stored with each.
     #[test]
     fn stackup_from_a_file_or_handle() {
@@ -1776,7 +1823,7 @@ mod tests {
             "ports": [{"id":1,"at":[0,0],"layer":"top","ref":"gnd"},{"id":2,"at":["L",0],"layer":"top","ref":"gnd"}], "sweep": {"from_ghz":1,"to_ghz":9.3}});
         let out = ask("simulate", json!({"design": thick, "goals": [{"s":"S21","min_db":-60}], "set": [{"L": 20}, {"L": 21}], "fidelity": "sketch"}));
         assert!(out.contains("1/1 pass, but do not trust that") && out.contains("\nwarning (L=20): result creates power"), "{out}");
-        assert!(call("simulate", &json!({"design": thick, "set": [{"L": 0}, {"L": "L-20"}]}), &|| false).unwrap().unwrap_err().contains("L=0 FAILED"));
+        assert!(call("simulate", &json!({"design": thick, "set": [{"L": 0}, {"L": "L-20"}]}), &|| false).unwrap().unwrap_err().contains("L=0 NOT SIMULATED"));
         // What only shows when the mesh is made, and goals that cannot be meant.
         let out = ask("simulate", json!({"design": thick, "from_ghz": 0.001, "to_ghz": 0.002, "set": {"L": 0.05}, "dry_run": true}));
         assert!(out.contains("cannot be simulated below"), "{out}");

@@ -43,7 +43,7 @@ fn modern(params: &Value) -> Result<bool, RpcError> {
 fn initialize(params: &Value) -> Value {
     let asked = params["protocolVersion"].as_str().unwrap_or("");
     let version = LEGACY.iter().find(|v| **v == asked).unwrap_or(&LEGACY[0]);
-    json!({"protocolVersion": version, "capabilities": {"tools": {}}, "serverInfo": server_info(), "instructions": tools::INSTRUCTIONS})
+    json!({"protocolVersion": version, "capabilities": {"tools": {}}, "serverInfo": server_info(), "instructions": tools::instructions()})
 }
 
 /// `twice` is a name the message gives twice in one object, if any.
@@ -59,7 +59,7 @@ fn dispatch(method: &str, params: &Value, twice: Option<&str>, initialized: bool
     }
     let mut result = match method {
         "server/discover" => json!({
-            "supportedVersions": [MODERN], "capabilities": {"tools": {}}, "instructions": tools::INSTRUCTIONS,
+            "supportedVersions": [MODERN], "capabilities": {"tools": {}}, "instructions": tools::instructions(),
             "_meta": {"io.modelcontextprotocol/serverInfo": server_info()}
         }),
         "tools/list" => json!({"tools": tools::list()}),

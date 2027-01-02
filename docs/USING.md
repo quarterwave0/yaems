@@ -104,7 +104,7 @@ The first line lists the nets, the second takes two of them:
 ./yaems simulate rf.json
 ```
 
-It prints every guess it made, such as which pads became ports. `--band` is the sweep in GHz; without it, `simulate` has to be given one. For an antenna near the board edge add `--plane none --margin 200`, which keeps all of the ground.
+It prints every guess it made, such as which pads became ports. The value of each part is a param with the name of the part, so `optimize` can take `"vary": ["L1", "C1"]` at once. `--band` is the sweep in GHz; without it, `simulate` has to be given one. For an antenna near the board edge add `--plane none --margin 200`, which keeps all of the ground.
 
 Most board files do not say what laminate the fab uses. Write it down once, and give it to every import with `--stackup fab.json`:
 

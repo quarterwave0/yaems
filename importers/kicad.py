@@ -1368,6 +1368,16 @@ def convert(b, nets, a):
     stack = [{**l, **({"plane": True, "net": planes[l["copper"]]} if l.get("copper") in planes else {})} for l in b.stack]
     d = {"stackup": stack, "copper": copper, "vias": vias, "ports": ports}
     if parts:
+        values = {}
+        for p in parts:
+            # Its name for its value, so that it can be tuned without changes to the file.
+            key, name = next(k for k in ("r", "l_nh", "c_pf") if k in p), re.sub(r"[^A-Za-z0-9_]", "_", p["name"])
+            name = "_" + name if name[:1].isdigit() else name
+            if name and name not in values:
+                values[name], p[key] = p[key], name
+        if values:
+            d = {"params": values, **d}
+            notes.append("values to tune, in ohm, nH and pF: " + ", ".join(f"{k} {v:g}" for k, v in list(values.items())[:8]) + (", ..." if len(values) > 8 else ""))
         d["parts"] = parts
     if a.pads:
         for p in sorted((p for p in b.pads if p["net"] in ours | {ground} and within(p["at"])), key=order):

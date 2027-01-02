@@ -312,7 +312,7 @@ def ground_below_a_part_stays_joined():
 def values_as_people_write_them():
     for value, want in (("4,7k", 4700), ("0402 10k", 10000), ("0603/4k7", 4700), ("10k 0402", 10000), ("49.9", 49.9), ("0R", 0)):
         d, said = run(board(ENDS, part("R1", (10, 7), TWO("S", "GND"), value), '(segment (start 9.4 7) (end 9.4 5) (width 0.3) (layer "F.Cu") (net "S"))', zone("GND", "B.Cu"), '(via (at 11 7) (size 0.5) (drill 0.3) (layers "F.Cu" "B.Cu") (net "GND"))'))
-        assert [p["r"] for p in d["parts"]] == [want], (value, said)
+        assert [p["r"] for p in d["parts"]] == ["R1"] and d["params"] == {"R1": want} and f"R1 {want:g}" in said, (value, said)
 
 
 @test
