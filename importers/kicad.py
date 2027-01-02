@@ -1366,7 +1366,7 @@ def convert(b, nets, a):
         more = len({x[2] for x in w})
         notes.append(f"port {len(ports)} is {p['ref']} pad {p['number']} on {p['net']}, against {n} " + (f"on {q['ref']}" if "ref" in q else f"beside it on {q['layer']}")
                      + (f"; {more} pads of {p['ref']} are on this net, --ports takes others" if more > 1 else "")
-                     + ("; a slot in the pad makes room for it" if extra and "cut" in extra[0] else "; a small tab on the pad makes room for it" if extra else ""))
+                     + ("; THIS IS A GUESS, as the pad is large: where the signal really comes in, add a small pad on the same net, or move the port there by hand" if printed(p) and extra and "cut" in extra[0] else "; a slot in the pad makes room for it" if extra and "cut" in extra[0] else "; a small tab on the pad makes room for it" if extra else ""))
     if backs - {ground}:
         notes.append(f"some ports return to {', '.join(sorted(backs - {ground}))}, as that is the nearest copper there")
     if len(backs) > 1:

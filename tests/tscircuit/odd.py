@@ -361,6 +361,10 @@ def ground_as_one_large_pad():
     some = part("ANT", [(None, 2, 0, shape(6, 7)), ("S", -3, 0, shape(5, 0.6)), ("GND", 0, 0, shape(18, 9, "bottom"))])
     d, said = run(board(NETS, some), "--margin", "0.5")
     assert abs(sum(area(s["poly"]) for s in on(d, "top") if not s.get("cut")) - 45) < 0.1, (said, d["copper"])
+    # Patch and feed as one pad: no one can tell where the signal comes in.
+    one = dict(shape="polygon", points=[P(-6, -0.3), P(-1, -0.3), P(-1, -3.5), P(5, -3.5), P(5, 3.5), P(-1, 3.5), P(-1, 0.3), P(-6, 0.3)], layer="top")
+    d, said = run(board(NETS, part("ANT", [("S", 0, 0, one), ("GND", 0, 0, shape(18, 9, "bottom"))])))
+    assert "THIS IS A GUESS" in said, said
     # A trace below a pad is still no ground.
     _, said, d = convert(board(NETS, patch[:-4], trace("GND", (-9, 0), (9, 0), width=2, layer="bottom")), "--ports", "ANT.2", "--plane", "none", "--margin", "50")
     assert d["ports"] == [] and "no port" in said, (d["ports"], said)
