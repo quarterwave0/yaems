@@ -433,7 +433,7 @@ impl Design {
             let element = match (&p.r, &p.l_nh, &p.c_pf) {
                 (Some(r), None, None) => Element::R(c.named(r, "r")?),
                 (None, Some(l), None) => Element::L { h: c.named(l, "l_nh")? * 1e-9, q },
-                (None, None, Some(f)) => Element::C { f: c.named(f, "c_pf")? * 1e-12, q },
+                (None, None, Some(f)) => Element::C { f: Some(c.named(f, "c_pf")? * 1e-12).filter(|f| *f != 0.0).unwrap_or(NOT_FITTED), q },
                 _ => return Err("give exactly one of r (ohm), l_nh, c_pf".into()),
             };
             if matches!(element, Element::R(_)) && q.is_some() {
@@ -728,13 +728,10 @@ impl Design {
             }
         }
         for p in &self.parts {
-            if let Element::C { f: 0.0, .. } = p.element {
-                errors.push(format!("{}: 0 pF is an open circuit; leave the part out, or use a small value such as 0.001", p.name));
-            }
             // Someone typed henries or farads.
             if let Element::L { h: v, .. } | Element::C { f: v, .. } = p.element
                 && let (field, unit, scale) = if let Element::L { .. } = p.element { ("l_nh", "nH", 1e9) } else { ("c_pf", "pF", 1e12) }
-                && v > 0.0 && v * scale < 1e-4
+                && v > 0.0 && v != NOT_FITTED && v * scale < 1e-4
             {
                 warnings.push(format!("{}: {field} is {:.1e} {unit}, next to nothing; {field} takes the number of {unit}, so 2.7 {unit} is 2.7", p.name, v * scale));
             }
@@ -903,6 +900,9 @@ fn nearest_edge(ops: &[Op], p: P2) -> Option<(f64, P2)> {
     // A real edge has copper on one side only.
     edges.into_iter().find(|(_, _, m, e)| copper([m[0] + e[0], m[1] + e[1]]) != copper([m[0] - e[0], m[1] - e[1]])).map(|(d, q, ..)| (d, q))
 }
+
+/// What 0 pF becomes, farad: as good as open, yet a number the solver can take.
+const NOT_FITTED: f64 = 1e-18;
 
 pub fn resolve_params(v: Option<&Value>) -> Result<Params, String> {
     let mut out = Params::new();
@@ -1399,7 +1399,8 @@ mod tests {
         let gap = json!([{"layer":"top","net":"A","rect":[0,3,1,8]},{"layer":"top","net":"B","rect":[2,3,3,8]}]);
         let part = |y: f64| json!({"layer":"top","from":[1,y],"to":[2,y],"c_pf":0.0});
         bad(short(gap.clone(), json!([]), json!([part(4.0), part(4.05)])), "on top of each other");
-        bad(short(gap, json!([]), json!([part(4.0)])), "open circuit");
+        // 0 pF is a part that is not fitted.
+        assert!(short(gap, json!([]), json!([part(4.0)])).is_empty());
     }
 
     fn copper_area(d: &Design) -> f64 {

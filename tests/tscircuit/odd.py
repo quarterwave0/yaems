@@ -226,8 +226,9 @@ def parts_and_their_values():
     halves = part("J1", [("S", -6, 0, RECT)]) + part("J2", [("T", 6, 0, RECT)]) + [trace("S", (-6, 0), (-0.6, 0)), trace("T", (0.6, 0), (6, 0))]
     for kind, value, want in (("resistor", dict(resistance=4700), {"r": 4700}), ("capacitor", dict(capacitance=2.2e-12), {"c_pf": 2.2}), ("inductor", dict(inductance=2.7e-9), {"l_nh": 2.7}), ("resistor", dict(resistance="1k"), {"r": 1000})):
         # Its name says nothing about it.
-        d, said = run(board(NETS, net("T"), halves, part("MATCH", two("S", "T"), "simple_" + kind, **value), BOTTOM), nets=("S", "T"))
-        assert len(d["parts"]) == 1 and want.items() <= d["parts"][0].items() and len(d["ports"]) == 2, said
+        d, said = run(board(NETS, net("T"), halves, part("3.MATCH", two("S", "T"), "simple_" + kind, **value), BOTTOM), nets=("S", "T"))
+        (kind, value), = want.items()
+        assert len(d["parts"]) == 1 and d["parts"][0][kind] == "_3_MATCH" and d["params"] == {"_3_MATCH": value} and len(d["ports"]) == 2, said
     d, said = run(board(NETS, net("T"), halves, part("R1", two("S", "T"), "simple_resistor", fit=False, resistance=50), BOTTOM), nets=("S", "T"))
     assert "parts" not in d and "R1 (50) is not fitted" in said, said
 
@@ -344,6 +345,38 @@ def vias_on_top_of_each_other():
     via = lambda a, b: {"type": "pcb_via", "x": 0, "y": 0, "outer_diameter": 0.6, "hole_diameter": 0.3, "layers": [a, b], "source_net_id": "net_S"}
     d, said = run(board(NETS, ENDS[:-1], trace("S", (-6, 0), (0, 0)), via("top", "inner1"), via("inner1", "inner2"), trace("S", (0, 0), (0, 3), layer="inner2"), BOTTOM, layers=4))
     assert [(v["from"], v["to"]) for v in d["vias"]] == [("top", "inner2")], d
+
+
+@test
+def ground_as_one_large_pad():
+    """As people draw the ground of an antenna, here a patch with its feed."""
+    shape = lambda w, h, layer="top": dict(shape="rect", width=w, height=h, layer=layer)
+    patch = part("ANT", [("S", 2, 0, shape(6, 7)), ("S", -3, 0, shape(5, 0.6)), ("GND", 0, 0, shape(18, 9, "bottom"))])
+    d, said = run(board(NETS, patch), "--ports", "ANT.2", "--plane", "none", "--margin", "50")
+    (port,), (x, y) = d["ports"], d["ports"][0]["at"]
+    assert port["ref"] == "bottom" and "no port" not in said, said
+    # At the end of the feed, not on its long side.
+    assert near((x, y), (4.5, 5)), port
+    # Only the feed has a net. What it touches comes along, all of it.
+    some = part("ANT", [(None, 2, 0, shape(6, 7)), ("S", -3, 0, shape(5, 0.6)), ("GND", 0, 0, shape(18, 9, "bottom"))])
+    d, said = run(board(NETS, some), "--margin", "0.5")
+    assert abs(sum(area(s["poly"]) for s in on(d, "top") if not s.get("cut")) - 45) < 0.1, (said, d["copper"])
+    # Patch and feed as one pad: no one can tell where the signal comes in.
+    one = dict(shape="polygon", points=[P(-6, -0.3), P(-1, -0.3), P(-1, -3.5), P(5, -3.5), P(5, 3.5), P(-1, 3.5), P(-1, 0.3), P(-6, 0.3)], layer="top")
+    d, said = run(board(NETS, part("ANT", [("S", 0, 0, one), ("GND", 0, 0, shape(18, 9, "bottom"))])))
+    assert "THIS IS A GUESS" in said, said
+    # A trace below a pad is still no ground.
+    _, said, d = convert(board(NETS, patch[:-4], trace("GND", (-9, 0), (9, 0), width=2, layer="bottom")), "--ports", "ANT.2", "--plane", "none", "--margin", "50")
+    assert d["ports"] == [] and "no port" in said, (d["ports"], said)
+
+
+@test
+def board_without_nets():
+    with tempfile.TemporaryDirectory() as tmp:
+        src = os.path.join(tmp, "b.circuit.json")
+        json.dump(board(part("A1", [(None, 0, 0, RECT)])), open(src, "w", encoding="utf-8"))
+        said = subprocess.run([sys.executable, str(TOOL), src], capture_output=True, text=True).stdout
+    assert "no nets" in said, said
 
 
 @test
