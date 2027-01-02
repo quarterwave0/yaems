@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Small boards with one odd thing each, as found on published boards: what the importer makes of them.
 Usage: tests/kicad/odd.py [yaems binary]"""
-import json, os, pathlib, re, subprocess, sys, tempfile
+import json, math, os, pathlib, re, subprocess, sys, tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
@@ -247,6 +247,101 @@ def options_that_cannot_be_meant():
         for args, want in ((["-o", out], "nothing written"), (["S", "-o", out], "wrote"), (["S", "-o", out], "replaced")):
             r = subprocess.run([sys.executable, ROOT / "importers/kicad.py", pcb, *args], capture_output=True, text=True, encoding="utf-8")
             assert want in r.stderr and bool(r.returncode) == (want == "nothing written"), (args, r.stderr)
+
+
+@test
+def ground_pin_closer_than_the_zone():
+    """A port beside a pad ends on the ground pin there, not at the clearance of the zone, which is inside it."""
+    d, said = run(board(part("J1", (4, 5), [("1", "S", 0, *SMD), ("2", "GND", -0.95, *SMD)]), part("J2", (16, 5), ONE("S")), TRACK, zone("GND", "F.Cu", fill=[(0, 0, 20, 3)]).replace("(clearance 0.2)", "(clearance 0.3)")))
+    assert d["ports"][0]["to"] == [3.45, d["ports"][0]["at"][1]], (said, d["ports"])
+
+
+@test
+def smooth_curve_stays_one():
+    bow = [(10 + 5 * math.cos(math.pi * i / 90), 2 + 5 * math.sin(math.pi * i / 90)) for i in range(91)]
+    track = "".join(f'(segment (start {a[0]:.5f} {a[1]:.5f}) (end {b[0]:.5f} {b[1]:.5f}) (width 1.9) (layer "F.Cu") (net "S"))' for a, b in zip(bow, bow[1:]))
+    d, _ = run(board(part("J1", (15, 2), ONE("S")), part("J2", (5, 2), ONE("S")), track, zone("GND", "B.Cu")))
+    path = max((s["path"] for s in on(d, "F.Cu") if "path" in s), key=len)
+    assert sum(map(math.dist, path, path[1:])) > 0.99 * 5 * math.pi and len(path) < 40, len(path)
+
+
+@test
+def pin_through_an_outer_plane():
+    """It would end on the layer before the plane, on a pad with no hole in the copper below."""
+    pin = [("1", "S", 0, "thru_hole circle", '(size 1.7 1.7) (drill 1) (layers "*.Cu")')]
+    d, said = run(board(part("J1", (4, 5), pin), part("J2", (16, 5), ONE("S")), TRACK, *(zone("GND", l) for l in ("In1.Cu", "In2.Cu", "B.Cu")), inner=2))
+    assert list(planes(d)) == ["In1.Cu", "In2.Cu"], said
+
+
+@test
+def ground_below_a_part_stays_joined():
+    """Two traces that close a ring: either one may get a gap, but not both. Nor do two halves of a pour join them."""
+    seg = lambda *p, net="GND", w=0.2: f'(segment (start {p[0]} {p[1]}) (end {p[2]} {p[3]}) (width {w}) (layer "F.Cu") (net "{net}"))'
+    cap = part("C1", (10, 5), [("1", "S", -1.4, *SMD), ("2", "A", 1.4, *SMD)], "10p")
+    lines = part("J1", (4, 5), ONE("S")) + part("J2", (16, 5), ONE("A")) + cap + seg(4, 5, 8.6, 5, net="S") + seg(11.4, 5, 16, 5, net="A")
+    ring = seg(9.6, 2, 9.6, 8) + seg(10.4, 2, 10.4, 8) + seg(9.6, 2, 10.4, 2) + seg(9.6, 8, 10.4, 8)
+    _, said = run(board(lines, ring, zone("VCC", "B.Cu")), "A", "--ground", "GND")
+    assert "C1 10p IS LEFT OUT: a trace of GND" in said, said
+    _, said = run(board(lines, seg(10, 2, 10, 8), zone("GND", "F.Cu", (5, 0, 15, 10)), zone("VCC", "B.Cu")), "A")
+    assert "C1 10p IS LEFT OUT: a trace of GND" in said, said
+    # Where the pour goes all around, it may.
+    short = lines.replace("(start 4 5)", "(start 7.5 5)").replace("(end 16 5)", "(end 12.5 5)").replace("(at 4 5)", "(at 7 5)").replace("(at 16 5)", "(at 13 5)")
+    d, said = run(board(short, seg(10, 2, 10, 8), zone("GND", "F.Cu")), "A")
+    assert [p["name"] for p in d["parts"]] == ["C1"] and "has a gap there" in said, said
+
+
+@test
+def values_as_people_write_them():
+    for value, want in (("4,7k", 4700), ("0402 10k", 10000), ("0603/4k7", 4700), ("10k 0402", 10000), ("49.9", 49.9), ("0R", 0)):
+        d, said = run(board(ENDS, part("R1", (10, 7), TWO("S", "GND"), value), '(segment (start 9.4 7) (end 9.4 5) (width 0.3) (layer "F.Cu") (net "S"))', zone("GND", "B.Cu"), '(via (at 11 7) (size 0.5) (drill 0.3) (layers "F.Cu" "B.Cu") (net "GND"))'))
+        assert [p["r"] for p in d["parts"]] == [want], (value, said)
+
+
+@test
+def holes_without_copper():
+    hole = part("H1", (10, 5.9), [("", "", 0, "np_thru_hole circle", '(size 1.6 1.6) (drill 1.6) (layers "*.Cu" "*.Mask")')])
+    d, said = run(board(ENDS, hole, zone("GND", "B.Cu"), zone("GND", "F.Cu")))
+    assert "goes through copper of S" in said and [s for s in on(d, "F.Cu", cut=True) if "poly" in s], said
+    d, said = run(board(ENDS, hole.replace("5.9", "7"), zone("GND", "B.Cu"), zone("GND", "F.Cu")))
+    assert "goes through" not in said and len([s for s in on(d, "F.Cu", cut=True) if "poly" in s and len(s["poly"]) == 16]) == 1, said
+
+
+@test
+def pads_made_of_lines_and_circles():
+    shape = '(size 0.5 0.5) (layers "F.Cu") (options (clearance outline) (anchor rect)) (primitives (gr_line (start 0 0) (end -2 0) (width 0.4)) (gr_circle (center -2 0) (end -1.5 0) (width 0)))'
+    d, _ = run(board(part("J1", (4, 5), [("1", "S", 0, "smd custom", shape)]), part("J2", (16, 5), ONE("S")), TRACK, zone("GND", "B.Cu")))
+    assert any(s.get("path") == [[x0, y] for x0 in (4.0, 2.0) for y in (s["path"][0][1],)] for s in on(d, "F.Cu", width=0.4)) and any(len(s.get("poly", [])) == 16 for s in on(d, "F.Cu")), on(d, "F.Cu")
+
+
+@test
+def outline_drawn_twice():
+    d, said = run(board(ENDS, zone("GND", "B.Cu"), edge=EDGE + EDGE))
+    assert len(d["ports"]) == 2 and "goes through" not in said, said
+
+
+@test
+def point_of_a_wide_corner():
+    """Square corners of the design reach further than the round ones of the board: here into another pad."""
+    wide = '(segment (start 4 7) (end 10 7) (width 2) (layer "F.Cu") (net "S")) (segment (start 10 7) (end 10 2) (width 2) (layer "F.Cu") (net "S"))'
+    d, said = run(board(part("J1", (4, 7), ONE("S")), part("J2", (10, 2), ONE("S")), wide, part("J3", (11.3, 8.3), ONE("X")), zone("GND", "B.Cu")))
+    assert [s["circle"] for s in on(d, "F.Cu", net="S") if "circle" in s] and "touch" not in said, said
+
+
+@test
+def pads_without_a_net():
+    """One that a trace touches is more of its copper, but no place for a port. Those without a name stay apart."""
+    lone = '(footprint "x" (layer "F.Cu") (at {} 5.5) (pad "" smd rect (at 0 0) (size 0.8 0.8) (layers "F.Cu")))'
+    d, said = run(board(ENDS, lone.format(10), lone.format(14).replace("5.5", "8"), zone("GND", "B.Cu")))
+    assert len(d["ports"]) == 2 and "S" in {s.get("net") for s in on(d, "F.Cu")} and "#" in str(on(d, "F.Cu")), said
+
+
+@test
+def box_that_cuts_off_pads():
+    with tempfile.TemporaryDirectory() as tmp:
+        pcb = os.path.join(tmp, "b.kicad_pcb")
+        open(pcb, "w", encoding="utf-8").write(board(ENDS, zone("GND", "B.Cu")))
+        r = subprocess.run([sys.executable, ROOT / "importers/kicad.py", pcb, "S", "--ports", "J1.1,J2.1", "--box=0,0,10,10"], capture_output=True, text=True, encoding="utf-8")
+        assert r.returncode and "J2.1 lies outside" in r.stderr, r.stderr
 
 
 for name, f in tests.items():

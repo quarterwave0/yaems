@@ -234,6 +234,12 @@ def spread(s, d=0.0):
     return x0 - d, y0 - d, x1 + d, y1 + d
 
 
+def gap(s, q):
+    """From a shape to a point."""
+    pts, half, full = line_of(s)
+    return 0 if covers(s, q) else min(off(q, u, v) for u, v in zip(pts, pts[1:])) - half
+
+
 def touch(s, t, gap=0.01):
     """Do two shapes meet? Less than 0.01 mm between them can not be made, and corners may stick out by that."""
     if not overlap(spread(s, gap), spread(t)):
@@ -263,10 +269,6 @@ def copper_at(copper, vias, planes, order, area):
         on += [dict(net=v.get("net"), circle=v["at"] + [v["pad"] / 2]) for v in through]
         return [(spread(s, 1), s) for s in on if s.get("pour") or overlap(spread(s, 1), area)]
 
-    def gap(s, q):
-        pts, half, full = line_of(s)
-        return 0 if covers(s, q) else min(off(q, u, v) for u, v in zip(pts, pts[1:])) - half
-
     def at(l, q):
         if l in planes:
             return planes[l], True
@@ -292,17 +294,20 @@ def join(copper, vias, pads, notes):
     # Only what a hole can hit on the layers where it has a pad for sure.
     holes = [dict(layer=l, net=v["net"], circle=v["at"] + [v["pad"] / 2]) for v in vias if v.get("net") for l in {v.get("from"), v.get("to")} - {None} or {s["layer"] for s in solid}]
     cuts, seen = [], set()
+    rows = sorted(((spread(s, 0.01), s, k < len(solid)) for k, s in enumerate(solid + holes)), key=lambda r: r[0][0])
     # A pad that belongs to no net is simply more of the copper it touches.
-    loose = lambda x: x["net"].endswith("(not connected)") and not x["net"].startswith(".")
-    while True:
-        bare = [s for s in solid if loose(s)]
-        found = next(((s["net"], t["net"]) for s in bare for t in solid + holes if t["net"] != s["net"] and not loose(t) and t["layer"] == s["layer"] and touch(s, t)), None)
-        if not found:
-            break
+    loose = lambda x: x["net"].endswith("(not connected)")
+    pairs = []
+    for i, (r, s, _) in enumerate(rows):
+        for q, t, _ in rows[i + 1:]:
+            if q[0] > r[2]:
+                break
+            if r[1] < q[3] and q[1] < r[3] and (loose(s) or loose(t)) and s["layer"] == t["layer"] and s["net"] != t["net"] and touch(s, t):
+                pairs += [(s, t), (t, s)]
+    while found := next(((s["net"], t["net"]) for s, t in pairs if loose(s) and not loose(t)), None):
         for x in copper + vias + holes + pads:
             if x.get("net") == found[0]:
-                x["net"] = found[1]
-    rows = sorted(((spread(s, 0.01), s, k < len(solid)) for k, s in enumerate(solid + holes)), key=lambda r: r[0][0])
+                x.update(net=found[1], **({"loose": True} if "ref" in x else {}))
     for i, (r, s, own) in enumerate(rows):
         for q, t, other in rows[i + 1:]:
             if q[0] > r[2]:
@@ -363,6 +368,7 @@ class Board:
         drills = {n[1]: num(c, "via_drill") for c in classes for n in all_of(c, "add_net")}
         self.clear = next((num(c, "clearance") for c in classes if c[1] == "Default"), rules["clearance"])
         self.tracks, self.vias, self.polys, self.zones, self.keepouts, self.pads, self.fills, edges = [], [], [], [], [], [], [], []
+        self.round_holes, self.lone = [], {}
         self.edges, self.filled = edges, any(one(z, "filled_polygon") for z in all_of(e, "zone"))
         for x in all_of(e, "segment", "arc"):
             pts = arc(x) if x[0] == "arc" else [tuple(nums(x, "start")), tuple(nums(x, "end"))]
@@ -381,6 +387,9 @@ class Board:
             self.notes.append("text in copper is left out")
         # The edge of the board, and the holes milled in it.
         rings = loops(edges)
+        # One that is drawn twice would be a hole as large as the board.
+        like = lambda r: [round(v, 1) for v in (*bounds(r), abs(area(r)))]
+        rings = [r for i, r in enumerate(rings) if all(max(abs(u - v) for u, v in zip(like(r), like(o))) > 0.15 for o in rings[:i])]
         around = lambda r: sum(inside(o, r[0]) for o in rings if o is not r)
         self.outlines, self.holes = [r for r in rings if around(r) % 2 == 0], [r for r in rings if around(r) % 2]
         self.edge_clear = rules["min_copper_edge_clearance"]
@@ -486,10 +495,11 @@ class Board:
                 out += arc(p)
         return out
 
-    def graphic(self, x, net, place, tie=False):
+    def graphic(self, x, net, place, tie=False, layers=None):
+        """Something drawn. What makes up a pad has no layer of its own, and is full if no line goes around it."""
         kind, width = x[0].split("_")[1], num(one(x, "stroke") or x, "width", 0) or 0
-        filled = (one(x, "fill") or ["", "no"])[1] in ("yes", "solid")
-        for l in ["Edge.Cuts"] if one(x, "layer")[1:] == ["Edge.Cuts"] else self.layers(x):
+        filled = (one(x, "fill") or ["", "yes" if layers and (x[0] == "gr_poly" or not width) else "no"])[1] in ("yes", "solid")
+        for l in layers or (["Edge.Cuts"] if one(x, "layer")[1:] == ["Edge.Cuts"] else self.layers(x)):
             base = dict(layer=l, net=net, tie=tie)
             if kind == "line":
                 pts = [tuple(nums(x, "start")), tuple(nums(x, "end"))]
@@ -527,6 +537,12 @@ class Board:
         first = len(self.pads)
         for p in all_of(f, "pad"):
             layers = self.layers(p)
+            if p[2] == "np_thru_hole" and (d := nums(p, "drill")):
+                pos, (w, h) = nums(p, "at"), (d * 2)[:2]
+                spot, r = place(pos[:2]), min(w, h) / 2
+                # Two half circles, apart if it is a slot.
+                ring = [(max(0, w / 2 - r) * s + r * math.cos(math.radians(t)), max(0, h / 2 - r) * u + r * math.sin(math.radians(t))) for s, u, turn_ in ((1, 1, 0), (-1, 1, 90), (-1, -1, 180), (1, -1, 270)) for t in (turn_ + 11.25, turn_ + 33.75, turn_ + 56.25, turn_ + 78.75)]
+                self.round_holes.append([turn(q, pos[2] if len(pos) > 2 else 0, spot) for q in ring])
             if p[2] == "np_thru_hole" or not layers:
                 continue
             pos = nums(p, "at")
@@ -537,11 +553,11 @@ class Board:
             drill = [v for v in (one(p, "drill") or [])[1:] if isinstance(v, str) and v != "oval"]
             off = nums(one(p, "drill") or [], "offset") or [0, 0]
             on = lambda q, c=centre, a=angle, o=off: turn((q[0] + o[0], q[1] + o[1]), a, c)
-            pad = dict(ref=ref, value=value, part=element(ref, value), absent=absent, number=p[1], net=self.net(p) or f"{ref}.{p[1]} (not connected)", at=centre, on=on, size=size, layers=layers, drill=float(drill[0]) if p[2] == "thru_hole" and drill else None)
+            pad = dict(ref=ref, value=value, part=element(ref, value), absent=absent, number=p[1], net=self.net(p) or self.loose(f, ref, p[1]), at=centre, on=on, size=size, layers=layers, drill=float(drill[0]) if p[2] == "thru_hole" and drill else None)
             pad["poly"] = [on(q) for q in self.pad_shape(p, size)]
             self.pads.append(pad)
-            for g in all_of(one(p, "primitives") or [], "gr_poly"):
-                self.polys += [dict(layer=l, net=pad["net"], tie=False, poly=[on(q) for q in self.points(one(g, "pts"))]) for l in layers]
+            for g in all_of(one(p, "primitives") or [], "gr_poly", "gr_rect", "gr_circle", "gr_line", "gr_arc", "gr_curve"):
+                self.graphic(g, pad["net"], on, layers=layers)
         # Copper drawn in a footprint, such as a printed antenna, belongs to its first pad.
         net = next((p["net"] for p in self.pads[first:] if p["net"]), "")
         for g in all_of(f, "fp_poly", "fp_rect", "fp_circle", "fp_line", "fp_arc", "fp_curve"):
@@ -549,6 +565,13 @@ class Board:
         # Such as the area below a connector that has to stay free. In coordinates of the board.
         for z in all_of(f, "zone"):
             self.zone(z)
+
+    def loose(self, f, ref, number):
+        """A name for a pad without a net: its own, but for others of the same number on this part."""
+        name, n = f"{ref or '?'}.{number or '?'}", 1
+        while self.lone.setdefault((name, n), f) is not f:
+            n += 1
+        return f"{name}{f' #{n}' if n > 1 else ''} (not connected)"
 
     @staticmethod
     def pad_shape(p, size):
@@ -593,6 +616,11 @@ def chains(tracks):
                 left.discard(j)
                 more = tracks[j]["pts"]
                 more = more if key(t, more[0]) == key(t, t["pts"][side]) else more[::-1]
+                # One that turns back on itself is two traces, as at a pad that both leave the same way.
+                (a, b), (c, d) = (t["pts"][-2:] if side else t["pts"][1::-1]), more[:2]
+                if (b[0] - a[0]) * (d[0] - c[0]) + (b[1] - a[1]) * (d[1] - c[1]) < -0.9 * math.dist(a, b) * math.dist(c, d):
+                    left.add(j)
+                    break
                 t["pts"] = t["pts"] + more[1:] if side else more[:0:-1] + t["pts"]
         out.append(t)
     # Where widths change at an angle, square ends would leave a notch.
@@ -610,6 +638,9 @@ def element(ref, value):
     kind = re.match(r"[A-Za-z]*", ref)[0].upper()
     if kind not in ("R", "L", "C", "FB"):
         return None
+    # A decimal comma, and the size of the part before its value.
+    value = re.sub(r"^\s*(01005|0201|0402|0603|0805|1206|1210|1812|2010|2512)(?=\D*$|[\s_/,;:-]+[\d.])[\s_/,;:-]*", "", value)
+    value = re.sub(r"^(\s*\d+),(\d)", r"\1.\2", value)
     m = re.match(r"\s*(\d+(?:\.\d+)?|\.\d+)\s*([pnuµμmkKMR]?)(\d*)", value)
     if not m or kind == "FB":
         return None
@@ -726,17 +757,15 @@ def places(b, p, planes, box, drawn):
                     for z in b.zones:
                         if z["layer"] != l or z["net"] == net or z["net"].startswith("("):
                             continue
-                        gap = z["clear"]
-                        if "gaps" in z:
-                            # Cut out before it came here, so look where it starts.
-                            first = lambda across: next((k / 50 for k in range(1, 76) if at(l, on(half + k / 50, across))), 9)
-                            far = first(0)
-                            near = far - 0.02
-                            for _ in range(12):
-                                gap = (near + far) / 2
-                                near, far = (near, gap) if at(l, on(half + gap, 0)) else (gap, far)
-                            there = at(l, on(half + far + 0.001, 0)) or (None, False)
-                            gap = 9 if there[0] != z["net"] else max(far, z["clear"]) if there[1] else far
+                        # Where the next copper starts. A pad of ground may be closer than the zone around it.
+                        far = next((k / 50 for k in range(1, 76) if at(l, on(half + k / 50, 0))), 9)
+                        near = far - 0.02
+                        for _ in range(12):
+                            gap = (near + far) / 2
+                            near, far = (near, gap) if at(l, on(half + gap, 0)) else (gap, far)
+                        there = at(l, on(half + far + 0.001, 0)) or (None, False)
+                        # Zones of tscircuit come cut out; others keep their clearance in the design, and fill all else.
+                        gap = 9 if there[0] != z["net"] else (max(far, z["clear"]) if there[1] else far) if "gaps" in z else z["clear"] if there[1] else min(far, z["clear"])
                         if inside(z["poly"], on(half + gap + 0.1, 0)) and all((at(l, on(half + gap + 0.1, a * wide)) or [None])[0] == z["net"] for a in (-0.5, 0, 0.5)) and not any((at(l, on(half + gap * k / 8, a * wide)) or [z["net"]])[0] != z["net"] for k in range(1, 8) for a in (-0.5, 0, 0.5)):
                             out.append((cost + 2, z["net"], dict(at=q, layer=l, to=on(half + gap, 0)), []))
     return out
@@ -772,7 +801,8 @@ def seat(b, p, pads, copper, vias, planes, kept, out, notes):
         n, runs = 20, []
         for i in range(-n, n + 1):
             t = half * i / n
-            if any(covers(s, on(past + 0.01, t)) for s in own):
+            # Nor past a corner that is cut off.
+            if any(covers(s, on(past + 0.01, t)) for s in own) or not past and not any(covers(s, on(-0.01, t)) for s in own):
                 continue
             if runs and runs[-1][1] == i - 1:
                 runs[-1][1] = i
@@ -826,20 +856,49 @@ def seat(b, p, pads, copper, vias, planes, kept, out, notes):
             return f"a trace of {pad['net']} as wide as its pad runs on below it, so there is no gap for a part"
     _, x, y = min((abs(x + y), x, y) for x in faces[0]["tries"] or [0] for y in faces[1]["tries"] or [0])
     met, m, n = between(x, y)
-    cut = []
-    for s in met:
-        if "path" not in s:
-            return f"copper of {s.get('net') or 'no net'} lies between its pads, and a part cannot bridge that"
-        pieces = split(s, m, n)
-        if s.get("net") in kept and not still_joined(s, pieces, copper, vias, planes):
-            return f"a trace of {s['net']} runs between its pads, and a part cannot bridge that"
-        cut.append((s, pieces))
+    if bad := next((s for s in met if "path" not in s), None):
+        return f"copper of {bad.get('net') or 'no net'} lies between its pads, and a part cannot bridge that"
+    cut = [(s, split(s, m, n)) for s in met]
+    for net in {s.get("net") for s in met} & kept:
+        # Pours keep out of the gap that a part bridges.
+        bare = {"layer": layer, "cut": True, "path": [m, n], "width": math.dist(m, n)}
+        if not still_joined(net, cut, [s for s in copper if s.get("pour")] + [bare] + [s for s in copper if not s.get("pour")], vias, planes, b.copper):
+            return f"a trace of {net} runs between its pads, and a part cannot bridge that"
     for s, pieces in cut:
         k = next(i for i, t in enumerate(copper) if t is s)
         copper[k:k + 1] = pieces
         notes.append(f"a trace of {s.get('net') or 'no net'} runs below {p['name']}, which a part cannot bridge: it has a gap there in the design" + (", as it is joined another way, too" if s.get("net") in kept else ""))
     copper.extend(slots)
     put(m, n)
+
+
+def rounded(copper, vias, order):
+    """Traces of the design have pointed corners, and those of the board round ones. Where the point of a wide
+    trace would reach other copper, the two legs end at a round piece."""
+    out = []
+    for s in copper:
+        if "path" not in s or s.get("cut") or len(s["path"]) < 3 or s["width"] < 0.3:
+            out.append(s)
+            continue
+        h, now, legs = s["width"] / 2, s["path"][:1], []
+        for a, p, c in zip(s["path"], s["path"][1:], s["path"][2:]):
+            now.append(p)
+            (ax, ay), (cx, cy) = (((q[0] - o[0]) / (math.dist(o, q) or 1), (q[1] - o[1]) / (math.dist(o, q) or 1)) for o, q in ((a, p), (p, c)))
+            turn_ = ax * cy - ay * cx
+            n1, n2 = ((ay, -ax), (cy, -cx)) if turn_ > 0 else ((-ay, ax), (-cy, cx))
+            k = (n1[0] + n2[0]) ** 2 + (n1[1] + n2[1]) ** 2
+            if k <= 1 or h * (2 / math.sqrt(k) - 1) < 0.02:
+                continue
+            tip = (p[0] + 2 * h * (n1[0] + n2[0]) / k, p[1] + 2 * h * (n1[1] + n2[1]) / k)
+            point = dict(poly=[[p[0] + h * n1[0], p[1] + h * n1[1]], list(tip), [p[0] + h * n2[0], p[1] + h * n2[1]]])
+            others = [t for t in copper if t["layer"] == s["layer"] and not t.get("cut") and not t.get("pour") and t.get("net") != s.get("net")]
+            i = order.index(s["layer"])
+            others += [dict(circle=v["at"] + [v["pad"] / 2]) for v in vias if v.get("net") != s.get("net") and order.index(v.get("from", order[0])) <= i <= order.index(v.get("to", order[-1]))]
+            if any(touch(point, t, 0.02) for t in others):
+                legs += [{**s, "path": now}, {**{k: v for k, v in s.items() if k not in ("path", "width")}, "circle": list(p) + [round(h, ROUND)]}]
+                now = [p]
+        out += legs + [{**s, "path": now + s["path"][-1:]}]
+    return out
 
 
 def split(s, m, n):
@@ -862,28 +921,57 @@ def split(s, m, n):
     return [{**s, "path": w} for w in out + [now] if len(w) > 1]
 
 
-def still_joined(s, pieces, copper, vias, planes):
-    """Are the two sides of a cut trace joined by other copper of its net?"""
-    net = s["net"]
-    same = pieces + [t for t in copper if t is not s and t.get("net") == net and not t.get("cut")]
-    group = list(range(len(same) + 1))
+def islands(net, layer, copper, vias, planes, order):
+    """The pieces that pours of a net make on a layer, as what lies between may divide them. On a grid, which
+    takes necks narrower than its step for open."""
+    x0, y0, x1, y1 = bounds([q for s in copper if s.get("pour") and s["net"] == net and s["layer"] == layer for q in s["poly"]])
+    step = max(0.2, math.sqrt((x1 - x0) * (y1 - y0) / 40000))
+    at = copper_at(copper, vias, planes, order, (x0, y0, x1, y1))
+    spot = lambda c: (x0 + (c[0] + 0.5) * step, y0 + (c[1] + 0.5) * step)
+    cells = {c for i in range(math.ceil((x1 - x0) / step)) for j in range(math.ceil((y1 - y0) / step)) for c in [(i, j)] if (at(layer, spot(c)) or [None])[0] == net}
+    out = []
+    while cells:
+        todo = [cells.pop()]
+        now = []
+        while todo:
+            i, j = todo.pop()
+            now.append((i, j))
+            for c in ((i + 1, j), (i - 1, j), (i, j + 1), (i, j - 1)):
+                if c in cells:
+                    cells.discard(c)
+                    todo.append(c)
+        out.append([spot(c) for c in now])
+    return out, step
+
+
+def still_joined(net, cut, copper, vias, planes, order):
+    """Is each trace of a net that got a gap still in one piece, by other copper of the net?"""
+    cut = [(s, pieces) for s, pieces in cut if s.get("net") == net]
+    left = [t for t in copper if not any(t is s for s, _ in cut)] + [w for _, pieces in cut for w in pieces]
+    same = [t for t in left if t.get("net") == net and not t.get("cut") and not t.get("pour")]
+    # Pieces of pours follow the shapes, and planes come last.
+    lands = [(l, points, step) for l in {t["layer"] for t in left if t.get("pour") and t["net"] == net} for found, step in [islands(net, l, left, vias, planes, order)] for points in found]
+    group = list(range(len(same) + len(lands) + 1))
 
     def root(i):
         while group[i] != i:
             i = group[i]
         return i
 
+    def lie_on(t, layer):
+        area = spread(t, 1)
+        return [len(same) + k for k, (l, points, step) in enumerate(lands) if l == layer and any(area[0] < q[0] < area[2] and area[1] < q[1] < area[3] and gap(t, q) < 0.8 * step for q in points)]
+
     for i, t in enumerate(same):
-        for j in range(i):
-            if root(i) != root(j) and same[j]["layer"] == t["layer"] and touch(t, same[j]):
-                group[root(i)] = root(j)
+        for j in [j for j in range(i) if same[j]["layer"] == t["layer"] and touch(t, same[j])] + lie_on(t, t["layer"]):
+            group[root(i)] = root(j)
     for v in vias:
         if v.get("net") == net:
             ring = dict(circle=v["at"] + [v["pad"] / 2])
-            held = [i for i, t in enumerate(same) if touch(t, ring)] + [len(same)] * (net in planes.values())
+            held = [i for i, t in enumerate(same) if touch(t, ring)] + [k for l in {l for l, _, _ in lands} for k in lie_on(ring, l)] + [len(group) - 1] * (net in planes.values())
             for i in held[1:]:
                 group[root(i)] = root(held[0])
-    return len({root(i) for i in range(len(pieces))}) == 1
+    return all(len({root(next(i for i, t in enumerate(same) if t is w)) for w in pieces}) == 1 for _, pieces in cut if pieces)
 
 
 def severed(start, own, slots, size):
@@ -979,6 +1067,11 @@ def convert(b, nets, a):
             box = [f([v] + [q[i % 2] + s for q in pads]) for i, (v, f, s) in enumerate(zip(box, (min, min, max, max), (-0.1, -0.1, 0.1, 0.1)))]
     if not any(box[0] < p[0] < box[2] and box[1] < p[1] < box[3] for t in filter(mine, b.tracks) for p in t["pts"]) and not any(box[0] < p["at"][0] < box[2] and box[1] < p["at"][1] < box[3] for p in filter(mine, b.pads)):
         raise SystemExit(f"nothing of these nets lies in {seen(box)}; give --box in the coordinates that {b.program} shows")
+    for p in parts[:] if a.box else []:
+        if not all(box[0] < p[k][0] < box[2] and box[1] < p[k][1] < box[3] for k in ("from", "to")):
+            parts.remove(p)
+            used.difference_update(map(id, by_ref[p["name"]]))
+            notes[:] = [n for n in notes if not n.startswith(f"{p['name']} {by_ref[p['name']][0]['value']} is a part")] + [f"{p['name']} {by_ref[p['name']][0]['value']} lies across the edge of --box, so it is left out"]
     within = lambda p, r=0: box[0] - r < p[0] < box[2] + r and box[1] - r < p[1] < box[3] + r
 
     # Layers that one net fills wherever they come near the nets. What else is on them further off is dropped.
@@ -1002,6 +1095,15 @@ def convert(b, nets, a):
         drilled = [(v["at"], v["pad"] / 2) for v in b.vias] + [(p["at"], max(math.dist(p["at"], q) for q in p["poly"])) for p in b.pads if l in p["layers"]] + [(((x0 + x1) / 2, (y0 + y1) / 2), math.dist((x0, y0), (x1, y1)) / 2) for x0, y0, x1, y1 in map(bounds, b.round_holes)]
         drilled = [(q, r + 0.3 + max([z["clear"] for z in b.zones if z["layer"] == l] + [0])) for q, r in drilled if near([(q[0] - r, q[1] - r), (q[0] + r, q[1] - r), (q[0] + r, q[1] + r), (q[0] - r, q[1] + r)])]
         explained = lambda q: any(abs(q[0] - v[0]) < r and math.dist(q, v) < r for v, r in drilled)
+        # Pads and other areas, such as a line drawn as one, on a grid.
+        for x in filter(mine, b.pads + b.polys):
+            if l in x.get("layers", [x.get("layer")]) or not (p := clip_poly(x["poly"], box)):
+                continue
+            x0, y0, x1, y1 = bounds(p)
+            small = [g for r, f in fills if overlap(r, (x0, y0, x1, y1)) for g in [clip_poly(f, (x0, y0, x1, y1))] if g]
+            n, m = (max(2, min(80, math.ceil(v / 0.2))) for v in (x1 - x0, y1 - y0))
+            if any(inside(p, q) and not any(inside(f, q) for f in small) and not explained(q) for i in range(n) for j in range(m) for q in [(x0 + (x1 - x0) * (i + 0.5) / n, y0 + (y1 - y0) * (j + 0.5) / m)]):
+                return False
         for s, w in zip(steps, widths):
             hole = 0
             for k in range(0, len(s), 20):
@@ -1009,22 +1111,26 @@ def convert(b, nets, a):
                 x0, y0, x1, y1 = bounds(part)
                 zone = (x0 - w - 0.7, y0 - w - 0.7, x1 + w + 0.7, y1 + w + 0.7)
                 small = [g for r, f in fills if overlap(r, zone) for g in [clip_poly(f, zone)] if g]
+                bare = lambda q: within(q) and not any(inside(f, q) for f in small) and not explained(q)
                 r = math.dist(part[0], part[-1]) or 1
                 across = ((part[0][1] - part[-1][1]) / r, (part[-1][0] - part[0][0]) / r)
+                n = math.ceil(w / 1.0) if w > 0.5 else 0
+                if any(bare(q) for p in part for i in range(-n, n + 1) if i for q in [(p[0] + across[0] * w / 2 * i / n, p[1] + across[1] * w / 2 * i / n)]):
+                    return False
                 for side in (0, -1, 1):
                     # A gap below a trace forces its return current around; one beside it, less so.
                     gap = 0
                     for p in part:
                         q = (p[0] + side * across[0] * (w / 2 + 0.5), p[1] + side * across[1] * (w / 2 + 0.5))
-                        bare = within(q) and not any(inside(f, q) for f in small)
+                        open_ = within(q) and not any(inside(f, q) for f in small)
                         # Even holes side by side are more than the clearance around a via.
-                        hole = hole if side else hole + 1 if bare else 0
+                        hole = hole if side else hole + 1 if open_ else 0
                         if hole > 13:
                             return False
-                        bare = bare and not explained(q)
-                        if bare and side and b.outlines:
-                            bare = any(inside(o, q) and min(off(q, u, v) for u, v in zip(o, o[1:] + o[:1])) > 0.6 for o in b.outlines)
-                        gap = gap + 1 if bare else 0
+                        open_ = open_ and not explained(q)
+                        if open_ and side and b.outlines:
+                            open_ = any(inside(o, q) and min(off(q, u, v) for u, v in zip(o, o[1:] + o[:1])) > 0.6 for o in b.outlines)
+                        gap = gap + 1 if open_ else 0
                         if gap > (4 if side else 0):
                             return False
         return True
@@ -1055,6 +1161,8 @@ def convert(b, nets, a):
         other = other or any(t["layer"] == l and t["net"] not in here and any(crosses(p, q) for p, q in zip(t["pts"], t["pts"][1:])) for t in b.tracks)
         other = other or any(x["layer"] == l and x.get("net") not in here and near(x["poly"]) for x in b.keepouts + b.polys)
         other = other or any(l in p["layers"] and p["drill"] is None and p["net"] not in here and near(p["poly"]) for p in b.pads)
+        # A pin through an outer plane would end just before it, on a pad with no hole below.
+        other = other or len(b.copper) > 2 and l in (b.copper[0], b.copper[-1]) and any(mine(p) and p["drill"] and within(p["at"]) for p in b.pads)
         if not other and filled(l):
             planes[l] = here.pop()
     for l, n in planes.items():
@@ -1092,7 +1200,15 @@ def convert(b, nets, a):
     for t in lines:
         # Tiny jogs in wide traces do nothing, but make spikes of their corners.
         pts, w = t["pts"], t["width"]
-        t["pts"] = [q for i, q in enumerate(pts) if not 0 < i < len(pts) - 1 or max(math.dist(q, pts[i - 1]), math.dist(q, pts[i + 1])) > w / 4 or off(q, pts[i - 1], pts[i + 1]) > w / 20]
+        t["pts"], over = pts[:1], []
+        for q, after in zip(pts[1:], pts[2:]):
+            # Measured against what is left of the trace, or a smooth curve would become straight.
+            over.append(q)
+            last = t["pts"][-1]
+            if max(math.dist(q, last), math.dist(q, after)) > w / 4 or any(off(p, last, after) > w / 20 for p in over):
+                t["pts"].append(q)
+                over = []
+        t["pts"].append(pts[-1])
         for run in cut_line(t["pts"], box):
             add(t["layer"], t["net"], path=[out(p) for p in run], width=t["width"], **({"tie": True} if t.get("tie") else {}))
     for j in joints:
@@ -1137,7 +1253,7 @@ def convert(b, nets, a):
             if hit:
                 copper.append(shape)
                 notes.append(f"a hole or cutout near ({sum(q[0] for q in p) / len(p):.2f}, {sign * sum(q[1] for q in p) / len(p):.2f}) goes through copper of {', '.join(hit[:4])}, which is taken away there")
-            elif h in b.round_holes and any("gaps" not in z for z in b.zones):
+            elif h in b.round_holes and near(h) and any("gaps" not in z and inside(z["poly"], h[0]) for z in b.zones):
                 copper.append(shape)
     # Some boards join pads with vias of next to no drill. They still conduct.
     token = [v for v in b.vias if within(v["at"]) and v["drill"] < 0.05]
@@ -1150,6 +1266,7 @@ def convert(b, nets, a):
         if within(v["at"]) and tuple(out(v["at"])) not in holes:
             hole(v["at"], v["drill"], v["pad"], v["net"], v["ends"])
 
+    copper = rounded(copper, vias, b.copper)
     join(copper, vias, b.pads, notes)
     for p in parts[:]:
         why = seat(b, p, by_ref[p["name"]], copper, vias, planes, ours | {ground}, out, notes)
@@ -1165,6 +1282,8 @@ def convert(b, nets, a):
     chosen = [b.pad_named(c.strip()) for c in a.ports.split(",")] if a.ports else None
     label = lambda p: f"{p['ref']}.{p['number']}"
     free = [p for p in sorted(b.pads, key=order) if p["net"] in ours - {ground}]
+    # Nor where a pad without a net just touches one of them, unless there is no other.
+    free = free if chosen else [p for p in free if not p.get("loose")] or free
     if chosen:
         held = {label(p): p for p in free if id(p) in used}
         for c in chosen:
@@ -1186,6 +1305,8 @@ def convert(b, nets, a):
     for p in free:
         if id(p) not in used and within(p["at"], 1e-6):
             ways.setdefault(label(p) if chosen else (p["ref"], p["net"]), []).append((p, places(b, p, planes, box, drawn)))
+    if lost := [c for c in chosen or [] if c not in ways]:
+        raise SystemExit(f"--ports: {', '.join(lost)} lies outside of what is kept, {seen(box)}")
     points = [k for k, w in ways.items() if re.match(r"TP\d", w[0][0]["ref"])]
     if not chosen and 1 < len(ways) - len(points):
         for k in points:
@@ -1224,7 +1345,7 @@ def convert(b, nets, a):
     if len(backs) > 1:
         # What joins them on the board, too, nearest first.
         at = lambda ref: min(math.dist(out(by_ref[ref][0]["at"]), q["at"]) for q in ports)
-        caps = sorted((r for r, pads in by_ref.items() if plain(pads) and not pads[0]["absent"] and {p["net"] for p in pads} <= backs and all(within(p["at"], -0.5) for p in pads)), key=at)[:8]
+        caps = sorted((r for r, pads in by_ref.items() if plain(pads) and not any(q["name"] == r for q in parts) and not pads[0]["absent"] and {p["net"] for p in pads} <= backs and all(within(p["at"], -0.5) for p in pads)), key=at)[:8]
         for r in caps:
             part(r, ", as ports return to both")
             if why := seat(b, parts[-1], by_ref[r], copper, vias, planes, ours | {ground}, out, notes):
@@ -1267,6 +1388,12 @@ def fab_stack(b, path):
     layers = d.get("stackup") if isinstance(d, dict) else d
     if not isinstance(layers, list) or not all(isinstance(l, dict) and ("copper" in l or "h" in l and "er" in l) for l in layers):
         raise SystemExit(f'--stackup {path}: this takes a list of layers from top to bottom, such as [{{"copper": "{b.copper[0]}"}}, {{"er": 4.2, "tand": 0.015, "h": 0.2}}, {{"copper": "{b.copper[-1]}"}}], or a design with such a "stackup"')
+    number = lambda v, least: isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= least
+    for i, l in enumerate(layers):
+        if "copper" in l and not number(l.get("t", 0), 0) or "copper" not in l and not (number(l["h"], 1e-4) and number(l["er"], 1) and number(l.get("tand", 0), 0)):
+            raise SystemExit(f"--stackup {path}: layer {i + 1}, {json.dumps(l)}: " + ("t is the thickness of the copper" if "copper" in l else "h is a thickness above 0, er at least 1, and tand the loss tangent") + ", as plain numbers in mm")
+        if i and "copper" in l and "copper" in layers[i - 1]:
+            raise SystemExit(f"--stackup {path}: there is nothing between the copper layers {layers[i - 1]['copper']} and {l['copper']}; give the laminate, such as {{\"er\": 4.2, \"tand\": 0.015, \"h\": 0.2}}")
     there = [l["copper"] for l in layers if "copper" in l]
     if len(there) != len(b.copper):
         raise SystemExit(f"--stackup {path} has {len(there)} copper layers, but the board has {len(b.copper)}: {', '.join(b.copper)}")
@@ -1345,7 +1472,7 @@ def main(doc, read):
     p.add_argument("--band")
     p.add_argument("--stackup")
     p.add_argument("--pads", action="store_true")
-    a = p.parse_args()
+    a = p.parse_intermixed_args()  # So that nets may come after options, too.
     options(a)
     try:
         b = read(a.board)

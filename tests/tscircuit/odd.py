@@ -412,6 +412,60 @@ def what_is_no_board():
             assert r.returncode and want in r.stderr and "Traceback" not in r.stderr and "worth reporting" not in r.stderr, (name, r.stderr)
 
 
+@test
+def stacked_vias_in_any_order():
+    import itertools
+    steps = [("top", "inner1"), ("inner1", "inner2"), ("inner2", "bottom")]
+    via = lambda a, b, n="S": {"type": "pcb_via", "pcb_via_id": a + n, "x": 0, "y": 0, "outer_diameter": 0.5, "hole_diameter": 0.2, "layers": [a, b], "source_net_id": "net_" + n}
+    ends = part("J1", [("S", -6, 0, RECT)]) + part("J2", [("S", 6, 0, RECT)]) + [trace("S", (-6, 0), (0, 0)), trace("S", (0, 0), (6, 0), layer="bottom")]
+    for order in itertools.permutations(steps):
+        d = convert(board(NETS, ends, *(via(*s) for s in order), layers=4))[2]
+        assert [(v["net"], v.get("from"), v.get("to")) for v in d["vias"]] == [("S", None, None)], (order, d["vias"])
+    # Of two nets one above the other, each keeps its own.
+    d = convert(board(NETS, ends, via("top", "inner1"), via("inner2", "bottom", "GND"), layers=4))[2]
+    assert sorted((v["net"], v["from"]) for v in d["vias"]) == [("GND", "inner2"), ("S", "top")], d["vias"]
+
+
+@test
+def blocks_of_one_name_in_others():
+    """RX.FILT and TX.FILT have the same keys for their nets, which only count within each."""
+    group = lambda i, name, up: {"type": "source_group", "source_group_id": i, "subcircuit_id": "s" + i, "is_subcircuit": True, "name": name, "parent_source_group_id": up}
+    groups = [group("rx", "RX", "b"), group("tx", "TX", "b"), group("f1", "FILT", "rx"), group("f2", "FILT", "tx"), group("b", None, None)]
+
+    def line(i, name, y, j):
+        k = {"subcircuit_id": "s" + i, "subcircuit_connectivity_map_key": "FILT_connectivity_net0"}
+        t = dict(trace(name, (-6, y), (6, y)), connection_name=None, **k)
+        pads = [dict(x, **k) if x["type"] == "source_port" else x for r, at in ((j, -6), (j + 1, 6)) for x in part(f"J{r}", [(name, at, y, RECT)])]
+        return [dict(net(name), **k), t] + [dict(x, subcircuit_id="s" + i) if x["type"] == "source_trace" else x for x in pads]
+
+    d, said = run(board(net("GND"), groups, line("f1", "A", 2, 1), line("f2", "B", -2, 3), BOTTOM), nets=("RX.FILT.A",))
+    assert len(d["ports"]) == 2 and {s["net"] for s in on(d, "top") if s.get("net")} == {"A", "B"}, said
+
+
+@test
+def slot_below_a_pad_or_a_wide_trace():
+    for copper in ([trace("S", (-6, 0), (-5, 0)), trace("S", (5, 0), (6, 0))] + part("W1", [("S", 0, 0, dict(shape="rect", width=10.2, height=1))]), [trace("S", (-6, 0), (6, 0), width=3)]):
+        gap = [P(0.4, -4), P(0.6, -4), P(0.6, -0.9 if len(copper) == 1 else 4), P(0.4, -0.9 if len(copper) == 1 else 4)]
+        d, said = run(board(NETS, part("J1", [("S", -6, 0, RECT)]) + part("J2", [("S", 6, 0, RECT)]), copper, pour("GND", "bottom", gaps=[gap])))
+        assert not planes(d), said
+
+
+@test
+def box_across_a_part():
+    d, said = run(board(LINE, trace("S", (-6, 0), (-0.95, 0)), BOTTOM), "--box=-9,-4,0,4", nets=("S", "T"))
+    assert not d.get("parts") and "lies across the edge of --box" in said, said
+
+
+@test
+def stackup_with_a_mistake():
+    with tempfile.TemporaryDirectory() as tmp:
+        fab = os.path.join(tmp, "fab.json")
+        for layer, want in (({"er": 4.1, "h": "0.3mm"}, "layer 2"), ({"er": 4.1, "h": -1}, "layer 2"), ({"er": 0.5, "h": 1}, "layer 2"), (None, "nothing between")):
+            json.dump([{"copper": "top"}] + [layer] * bool(layer) + [{"copper": "bottom"}], open(fab, "w"))
+            code, said, _ = convert(board(NETS, ENDS, BOTTOM), "--stackup", fab)
+            assert code == 1 and want in said, said
+
+
 for name, f in tests.items():
     f()
     print("ok", name.replace("_", " "))

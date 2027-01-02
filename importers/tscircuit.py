@@ -279,7 +279,10 @@ class Board(kicad.Board):
 
     def name_nets(self, every):
         same = self.same = Joined()
-        key = lambda x: x.get("subcircuit_connectivity_map_key")
+        # Keys start with the name of their block, and two blocks of one name inside others have the same keys.
+        blocks = [x.get("name") for x in every("source_group") if x.get("is_subcircuit")]
+        self.double = {n for n in blocks if n and blocks.count(n) > 1}
+        key = self.key
         sources = {x.get("source_net_id") for x in every("source_net")} | {x.get("source_trace_id") for x in every("source_trace")}
         self.ports = {x["pcb_port_id"]: x["source_port_id"] for x in every("pcb_port")}
         for x in every("source_net"):
@@ -394,8 +397,14 @@ class Board(kicad.Board):
         name = self.plain(name)
         return self.pad_alias.get(name, name)
 
+    def key(self, x):
+        k = x.get("subcircuit_connectivity_map_key")
+        if not k or k.split("_connectivity_")[0] not in self.double:
+            return k
+        return f"{k} of {x['subcircuit_id']}" if x.get("subcircuit_id") else None
+
     def net_of(self, x):
-        for i in [x.get(k) for k in ("subcircuit_connectivity_map_key", "source_net_id", "source_trace_id", "pcb_trace_id", "pcb_port_id")] + list(x.get("pcb_port_ids") or []):
+        for i in [self.key(x)] + [x.get(k) for k in ("source_net_id", "source_trace_id", "pcb_trace_id", "pcb_port_id")] + list(x.get("pcb_port_ids") or []):
             if i and (name := self.title.get(self.same.root(i))):
                 return name
         return ""
@@ -501,16 +510,19 @@ class Board(kicad.Board):
         return best, 0, [a, a] if a > 1e-3 else None
 
     def via(self, spot, pad, drill, ends, net):
-        same = next((v for v in self.vias if math.dist(spot, v["at"]) < 0.01), None)
-        if same:
-            # The same one again, or one on top of it, which makes one barrel of both.
-            i, j = (self.copper.index(l) for l in same["ends"])
-            if min(ends) <= j and max(ends) >= i and not i <= min(ends) <= max(ends) <= j:
-                same.update(ends=[self.copper[min(i, *ends)], self.copper[max(j, *ends)]], pad=max(pad, same["pad"]))
-            if same["net"] == "(no net)" and net:
-                same["net"] = net
-        if not same:
-            self.vias.append(dict(at=spot, pad=pad, drill=drill, ends=[self.copper[min(ends)], self.copper[max(ends)]], net=net or "(no net)"))
+        i, j, net = min(ends), max(ends), net or "(no net)"
+        # The same one again, or one that goes on where another ends, which makes one barrel of both.
+        while True:
+            for v in self.vias:
+                k, l = (self.copper.index(e) for e in v["ends"])
+                if math.dist(spot, v["at"]) < 0.01 and i <= l and j >= k and (v["net"] == net or "(no net)" in (v["net"], net)):
+                    break
+            else:
+                break
+            self.vias.remove(v)
+            pad = v["pad"] if k <= i and j <= l else pad if i <= k and l <= j else max(pad, v["pad"])
+            spot, drill, i, j, net = v["at"], v["drill"], min(i, k), max(j, l), net if v["net"] == "(no net)" else v["net"]
+        self.vias.append(dict(at=spot, pad=pad, drill=drill, ends=[self.copper[i], self.copper[j]], net=net))
 
     def trace(self, x):
         net, now = self.net_of(x), None
