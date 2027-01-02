@@ -257,9 +257,31 @@ def touch(s, t, gap=0.01):
     return False
 
 
-def copper_at(copper, vias, planes, order, area):
+def joined(b, mine):
+    """Pads and shapes without a net that touch copper of these nets, or each other: `join` makes them one with it,
+    such as an antenna of several pads of which only the feed has a net."""
+    flat = lambda x: [(l, {"poly": x["poly"]}) for l in x.get("layers") or [x["layer"]]]
+    left = [(x, flat(x)) for x in b.pads + b.polys if x["net"].endswith("(not connected)")]
+    todo = left and [s for x in filter(mine, b.pads + b.polys) for s in flat(x)] + [(t["layer"], {"path": t["pts"], "width": t["width"]}) for t in filter(mine, b.tracks)]
+    found = []
+    while todo and left:
+        l, s = todo.pop()
+        hit = [w for w in left if any(k == l and overlap(spread(t, 0.02), spread(s, 0.02)) and touch(s, t) for k, t in w[1])]
+        left = [w for w in left if not any(w is h for h in hit)]
+        found += [x for x, _ in hit]
+        todo += [t for _, f in hit for t in f]
+    return found
+
+
+def broad(s):
+    """Whether a shape could be the ground of a port, as when it is drawn as one large pad."""
+    x0, y0, x1, y1 = spread(s)
+    return "poly" in s and min(x1 - x0, y1 - y0) >= 5 and abs(area(s["poly"])) > 12
+
+
+def copper_at(copper, vias, planes, order, area, ground=False):
     """Function of a layer and a point near an area: the net of the finished design there, and whether it is a pour
-    or plane. Not what KiCad filled last, as that keeps other distances and leaves out loose pieces."""
+    or plane, or with `ground` a shape that is large enough to serve as one. Not what KiCad filled last, as that keeps other distances and leaves out loose pieces."""
     found = {}
 
     def shapes(l):
@@ -280,7 +302,7 @@ def copper_at(copper, vias, planes, order, area):
                 # A little more than its clearance, as round holes become corners.
                 now = None if any(not t.get("cut") and not t.get("pour") and not t.get("tie") and t.get("net") != s["net"] and gap(t, q) < s["clear"] + 0.05 for t in close) else (s["net"], True)
             elif not s.get("pour") and covers(s, q):
-                now = None if s.get("cut") else (s.get("net"), False)
+                now = None if s.get("cut") else (s.get("net"), ground and broad(s))
         return now
 
     return at
@@ -729,6 +751,9 @@ def places(b, p, planes, box, drawn):
             line = lambda along, mid, reach: [on(along, mid + reach * (2 * i / n - 1)) for n in [max(4, math.ceil(reach / 0.05))] for i in range(n + 1)]
             d = [on(1, 0)[i] - on(0, 0)[i] for i in (0, 1)]
             cost = -(d[0] * away[0] + d[1] * away[1]) / (math.hypot(*away) or 1) + (0 if ends[l] or not any(away) else 5)
+            if not any(away) and wide > 2 * half:
+                # A strip without a trace, such as the feed of an antenna, is fed at its end.
+                cost += 0.4
             tries = [(cost, half, 0, wide, 0)]
             for reach in (wide / 2, wide / 4):
                 if reach >= 0.05:
@@ -1057,13 +1082,14 @@ def convert(b, nets, a):
     else:
         pts = [p for t in filter(mine, b.tracks) for p in t["pts"]] + [p for x in filter(mine, b.pads + b.polys) for p in x["poly"]] + [v["at"] for v in filter(mine, b.vias)]
         pts += [p[k] for p in parts for k in ("from", "to")]
+        pts += [p for x in joined(b, mine) for p in x["poly"]]
         m = a.margin
         box = [min(p[0] for p in pts) - m, min(p[1] for p in pts) - m, max(p[0] for p in pts) + m, max(p[1] for p in pts) + m]
         # Not past the end of the board.
         edge = [p for r in b.outlines for p in r] or [p for z in b.zones for p in z["poly"]] + [p for t in b.tracks for p in t["pts"]]
         if edge:
             box = [max(box[0], min(p[0] for p in edge)), max(box[1], min(p[1] for p in edge)), min(box[2], max(p[0] for p in edge)), min(box[3], max(p[1] for p in edge))]
-            pads = [q for x in filter(mine, b.pads + b.polys) for q in x["poly"]]
+            pads = [q for x in [*filter(mine, b.pads + b.polys), *joined(b, mine)] for q in x["poly"]]
             box = [f([v] + [q[i % 2] + s for q in pads]) for i, (v, f, s) in enumerate(zip(box, (min, min, max, max), (-0.1, -0.1, 0.1, 0.1)))]
     if not any(box[0] < p[0] < box[2] and box[1] < p[1] < box[3] for t in filter(mine, b.tracks) for p in t["pts"]) and not any(box[0] < p["at"][0] < box[2] and box[1] < p["at"][1] < box[3] for p in filter(mine, b.pads)):
         raise SystemExit(f"nothing of these nets lies in {seen(box)}; give --box in the coordinates that {b.program} shows")
@@ -1296,7 +1322,8 @@ def convert(b, nets, a):
         free = sorted((p for p in free if label(p) in chosen), key=lambda p: chosen.index(label(p)))
     def drawn(room):
         (x0, y1), (x1, y0) = out(room[:2]), out(room[2:])
-        at = copper_at(done, vias, planes, b.copper, (x0, y0, x1, y1))
+        # Ground may be drawn as one large pad.
+        at = copper_at(done, vias, planes, b.copper, (x0, y0, x1, y1), ground=True)
         return lambda l, q: at(l, out(q))
 
     done = list(copper)
@@ -1518,6 +1545,8 @@ def main(doc, read):
         print("layers:", ", ".join(b.copper))
         for n in sorted(n for n in set(size) | set(pads) if n and "(no" not in n):
             print(f"{n}: {size.get(n, 0):.1f} mm of track; pads {', '.join(pads.get(n, ['none'])[:6])}{' ...' if len(pads.get(n, [])) > 6 else ''}")
+        if not any(n and "(no" not in n for n in set(size) | set(pads)):
+            print(f"no nets: none of the {len(b.pads)} pads is connected to anything. Give the net of the signal and that of the ground a name in the source of the board, and import again")
         if a.out:
             raise SystemExit(f"nothing written to {a.out}: name the nets to import, after the board")
         return

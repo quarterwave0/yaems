@@ -348,6 +348,34 @@ def vias_on_top_of_each_other():
 
 
 @test
+def ground_as_one_large_pad():
+    """As people draw the ground of an antenna, here a patch with its feed."""
+    shape = lambda w, h, layer="top": dict(shape="rect", width=w, height=h, layer=layer)
+    patch = part("ANT", [("S", 2, 0, shape(6, 7)), ("S", -3, 0, shape(5, 0.6)), ("GND", 0, 0, shape(18, 9, "bottom"))])
+    d, said = run(board(NETS, patch), "--ports", "ANT.2", "--plane", "none", "--margin", "50")
+    (port,), (x, y) = d["ports"], d["ports"][0]["at"]
+    assert port["ref"] == "bottom" and "no port" not in said, said
+    # At the end of the feed, not on its long side.
+    assert near((x, y), (4.5, 5)), port
+    # Only the feed has a net. What it touches comes along, all of it.
+    some = part("ANT", [(None, 2, 0, shape(6, 7)), ("S", -3, 0, shape(5, 0.6)), ("GND", 0, 0, shape(18, 9, "bottom"))])
+    d, said = run(board(NETS, some), "--margin", "0.5")
+    assert abs(sum(area(s["poly"]) for s in on(d, "top") if not s.get("cut")) - 45) < 0.1, (said, d["copper"])
+    # A trace below a pad is still no ground.
+    _, said, d = convert(board(NETS, patch[:-4], trace("GND", (-9, 0), (9, 0), width=2, layer="bottom")), "--ports", "ANT.2", "--plane", "none", "--margin", "50")
+    assert d["ports"] == [] and "no port" in said, (d["ports"], said)
+
+
+@test
+def board_without_nets():
+    with tempfile.TemporaryDirectory() as tmp:
+        src = os.path.join(tmp, "b.circuit.json")
+        json.dump(board(part("A1", [(None, 0, 0, RECT)])), open(src, "w", encoding="utf-8"))
+        said = subprocess.run([sys.executable, str(TOOL), src], capture_output=True, text=True).stdout
+    assert "no nets" in said, said
+
+
+@test
 def printed_copper_gets_no_port():
     filter = part("FL1", [("S", x, 0, dict(shape="rect", width=2.4, height=h)) for x, h in ((-2.4, 1), (0, 4), (2.4, 1))])
     d, said = run(board(NETS, ENDS, filter, BOTTOM))
