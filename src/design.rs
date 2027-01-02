@@ -97,7 +97,8 @@ pub fn read(path: &str) -> Result<Value, String> {
     if text.len() as u64 > MOST {
         return Err(format!("{path} is over {} MB, too large for a design", MOST / 1_000_000));
     }
-    crate::args::parse_once(&text).map_err(|e| format!("{path}: {e}"))
+    let noted = || text.lines().any(|l| l.trim_start().starts_with("//") || l.trim_start().starts_with('#'));
+    crate::args::parse_once(&text).map_err(|e| format!("{path}: {e}{}", if noted() { "; JSON has no comments, so take those out" } else { "" }))
 }
 
 /// The whole path of a file, as a relative one starts wherever the program was started.
@@ -1045,7 +1046,41 @@ impl Outline {
     /// Polygons whose union covers everything within `c` of the shape.
     fn grown(&self, c: f64) -> Vec<Vec<P2>> {
         match self {
-            Outline::Path { pts, width } => vec![strip(&stretched(pts, c), width / 2.0 + c)],
+            Outline::Path { pts, width } => {
+                let mut out = vec![strip(&stretched(pts, c), width / 2.0 + c)];
+                // Where a path turns back, its bevelled corner hardly moves out, so each leg goes on beyond it.
+                let (mut from, n) = (0, pts.len());
+                let dir = |i: usize| {
+                    let (a, b) = (pts[i], pts[i + 1]);
+                    let l = (b[0] - a[0]).hypot(b[1] - a[1]);
+                    [(b[0] - a[0]) / l, (b[1] - a[1]) / l]
+                };
+                let mut legs = vec![];
+                for i in 1..n.saturating_sub(1) {
+                    let (a, b) = (dir(i - 1), dir(i));
+                    let half = (0.5 * (1.0 + a[0] * b[0] + a[1] * b[1])).max(0.0).sqrt();
+                    if half < 0.5 {
+                        legs.push((from, i, c + half * width / 2.0));
+                        from = i;
+                    }
+                }
+                if !legs.is_empty() {
+                    legs.push((from, n - 1, c + width / 4.0));
+                }
+                out.extend(legs.into_iter().map(|(a, b, by)| strip(&stretched(&pts[a..=b], by), width / 2.0 + c)));
+                // The inner corner of a bend reaches past a leg that is shorter than that, so go around the outline.
+                let inner = |i: usize| if i == 0 || i + 1 >= n { 0.0 } else {
+                    let (a, b) = (dir(i - 1), dir(i));
+                    let (cos, sin) = (a[0] * b[0] + a[1] * b[1], a[0] * b[1] - a[1] * b[0]);
+                    if cos < -0.5 { 0.0 } else { width / 2.0 * sin.abs() / (1.0 + cos) }
+                };
+                if (1..n).any(|i| (pts[i][0] - pts[i - 1][0]).hypot(pts[i][1] - pts[i - 1][1]) < inner(i - 1) + inner(i)) {
+                    let p = self.polygon();
+                    let sides = (0..p.len()).map(|i| [p[i], p[(i + 1) % p.len()]]).filter(|s| s[0] != s[1]);
+                    out.extend(sides.map(|s| strip(&stretched(&s, c), c)));
+                }
+                out
+            }
             // The outline moved out, side by side, with sides that meet at a point: a round pad would
             // else get a hole with teeth. Corners sharper than square keep square ends.
             Outline::Poly(p) => {
@@ -1217,7 +1252,9 @@ fn spacing(a: &[Vec<P2>], b: &[Vec<P2>]) -> f64 {
 pub fn check(path: &str, as_json: bool) -> Result<String, String> {
     let given = read(path)?;
     // Or arguments for a tool, with the design inside.
-    let call = if given.get("copper").is_none() && given.get("design").is_some() { given } else { json!({"design": given}) };
+    let mut call = if given.get("copper").is_none() && given.get("design").is_some() { given } else { json!({"design": given}) };
+    crate::tools::settle_stackup(&mut call, path)?;
+    let from = crate::tools::stackup_file(&call);
     let v = crate::tools::bare(&call["design"])?;
     let d = Design::parse(&v)?;
     if as_json && !d.made.is_empty() {
@@ -1255,6 +1292,9 @@ pub fn check(path: &str, as_json: bool) -> Result<String, String> {
         }
     }
     let mut out = format!("ok: {} copper layers, {} shapes over {} x {}, {} vias, {} ports, {} parts", names.len(), d.shapes.len(), d.unit.bare((hi[0] - lo[0]).max(0.0)), d.unit.len((hi[1] - lo[1]).max(0.0)), d.vias.len(), d.ports.len(), d.parts.len());
+    if let Some(f) = from {
+        out += &format!("\nstackup from {f}");
+    }
     // What would stop a simulation is a mistake too, and only shows when it is prepared.
     let more = crate::tools::prepare(&call)?;
     if !more.is_empty() {

@@ -1380,11 +1380,19 @@ def convert(b, nets, a):
 
 def fab_stack(b, path):
     """The laminate that the board is really made of, as the user has it in a file."""
-    try:
-        with open(path, encoding="utf-8") as f:
-            d = json.load(f)
-    except (OSError, ValueError) as e:
-        raise SystemExit(f"--stackup {path}: {e}")
+    seen = path
+    for _ in range(8):
+        try:
+            with open(path, encoding="utf-8-sig") as f:
+                d = json.load(f)
+        except OSError as e:
+            raise SystemExit(f"--stackup {seen}: {e}")
+        except ValueError as e:
+            raise SystemExit(f"--stackup {path} is not a JSON file, in UTF-8 and without comments: {e}")
+        if not isinstance(d, dict) or not isinstance(d.get("stackup"), str):
+            break
+        # A design that itself names a file.
+        path = os.path.join(os.path.dirname(path), d["stackup"]) if os.path.isfile(os.path.join(os.path.dirname(path), d["stackup"])) else d["stackup"]
     layers = d.get("stackup") if isinstance(d, dict) else d
     if not isinstance(layers, list) or not all(isinstance(l, dict) and ("copper" in l or "h" in l and "er" in l) for l in layers):
         raise SystemExit(f'--stackup {path}: this takes a list of layers from top to bottom, such as [{{"copper": "{b.copper[0]}"}}, {{"er": 4.2, "tand": 0.015, "h": 0.2}}, {{"copper": "{b.copper[-1]}"}}], or a design with such a "stackup"')
@@ -1392,6 +1400,11 @@ def fab_stack(b, path):
     for i, l in enumerate(layers):
         if "copper" in l and not number(l.get("t", 0), 0) or "copper" not in l and not (number(l["h"], 1e-4) and number(l["er"], 1) and number(l.get("tand", 0), 0)):
             raise SystemExit(f"--stackup {path}: layer {i + 1}, {json.dumps(l)}: " + ("t is the thickness of the copper" if "copper" in l else "h is a thickness above 0, er at least 1, and tand the loss tangent") + ", as plain numbers in mm")
+        odd = set(l) - ({"copper", "t", "plane", "net", "rough_um", "sigma"} if "copper" in l else {"er", "h", "tand", "at_ghz", "mask"})
+        if odd:
+            raise SystemExit(f"--stackup {path}: layer {i + 1}, {json.dumps(l)}: {' and '.join(sorted(odd))} is not known here; copper takes t and rough_um, laminate er, h, tand, at_ghz and mask")
+        if l.get("mask") and 0 < i < len(layers) - 1:
+            raise SystemExit(f"--stackup {path}: layer {i + 1} is a solder mask, which must be the first or the last layer")
         if i and "copper" in l and "copper" in layers[i - 1]:
             raise SystemExit(f"--stackup {path}: there is nothing between the copper layers {layers[i - 1]['copper']} and {l['copper']}; give the laminate, such as {{\"er\": 4.2, \"tand\": 0.015, \"h\": 0.2}}")
     there = [l["copper"] for l in layers if "copper" in l]
@@ -1400,6 +1413,11 @@ def fab_stack(b, path):
     # Other names are fine, as the order counts, but not the same ones in another order.
     if any(n in b.copper and n != m for n, m in zip(there, b.copper)):
         raise SystemExit(f"--stackup {path} has the copper layers {', '.join(there)}, but the board has {', '.join(b.copper)}, from top to bottom")
+    unit = d.get("units", "mm") if isinstance(d, dict) else "mm"
+    scale = {"mm": 1, "mil": 0.0254, "um": 1e-3, "in": 25.4}.get(unit)
+    if not scale:
+        raise SystemExit(f"--stackup {path}: units is {unit}; use mm, mil, um or in")
+    layers = [{k: round(v * scale, 6) if k in ("h", "t") else v for k, v in l.items()} for l in layers]
     thick = lambda ls: sum(l.get("h", l.get("t", 0.035) if "copper" in l else 0) for l in ls)
     if abs(thick(layers) - thick(b.stack)) > 0.1 * thick(b.stack):
         b.notes.append(f"{path} IS {thick(layers):.2f} mm THICK, but the board file says {thick(b.stack):.2f} mm: took {path}. Is it the one for this board?")
@@ -1453,10 +1471,12 @@ def options(a):
         raise SystemExit(f"--band goes from the lower to the higher frequency in GHz, 0.001 to 200, but got {a.band[0]:g},{a.band[1]:g}")
     if a.out and os.path.exists(a.out) and os.path.exists(a.board) and os.path.samefile(a.out, a.board):
         raise SystemExit("-o names the board file itself, which would be lost; give the design a name of its own")
+    if a.out and a.stackup and os.path.exists(a.out) and os.path.exists(a.stackup) and os.path.samefile(a.out, a.stackup):
+        raise SystemExit("-o names the stackup file itself, which would be lost; give the design a name of its own")
 
 
 def read(path):
-    return Board(parse(open(path, encoding="utf-8").read()), rules(path))
+    return Board(parse(open(path, encoding="utf-8-sig").read()), rules(path))
 
 
 def main(doc, read):

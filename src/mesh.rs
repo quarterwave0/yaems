@@ -21,6 +21,8 @@ pub type P3 = [f64; 3];
 const SNAP: f64 = 1e-4;
 /// Triangles lower than this are rounding, not copper.
 const FLAT: f64 = 1e-3;
+/// Points of a line may have merged with one of the outline up to `FLAT` away.
+const NEAR: f64 = FLAT + 5.0 * SNAP;
 /// Cells per wavelength in the first mesh of signoff. Later ones have more.
 pub const SIGNOFF: f64 = 28.0;
 
@@ -1230,6 +1232,20 @@ impl Sheet {
             }
             less.iter().for_each(|i| step[*i] = step[*i].map(|x| if round >= 5 { 0.0 } else { 0.5 * x }));
         }
+        // The line across a bridge ends on the outline, also where that has lost a step of a few micrometres,
+        // here or as it moves.
+        let mut gaps: Vec<&mut P2> = gaps.collect();
+        let onto = |sides: &[Side], lines: &mut [Vec<P2>], gaps: &mut [&mut P2]| {
+            let ends: std::collections::HashSet<Grid> = gaps.iter().map(|p| key(**p)).collect();
+            for p in lines.iter_mut().flatten().filter(|p| ends.contains(&key(**p))).chain(gaps.iter_mut().map(|p| &mut **p)) {
+                if let Some((r, s)) = sides.iter().map(|s| (off(*p, s.a, s.b), s)).min_by(|a, b| a.0.total_cmp(&b.0))
+                    && (SNAP..0.01).contains(&r)
+                {
+                    *p = snap(s.at(dot(sub(*p, s.a), s.dir).clamp(0.0, s.len)));
+                }
+            }
+        };
+        onto(&self.sides, &mut self.lines, &mut gaps);
         let sides = &self.sides;
         let drag = |p: &mut P2| {
             let corner = (0..n).find(|i| dist(sides[*i].a, *p) < 3.0 * SNAP).map(|i| step[i]);
@@ -1247,7 +1263,7 @@ impl Sheet {
             }
         };
         self.lines.iter_mut().flatten().for_each(drag);
-        gaps.for_each(drag);
+        gaps.iter_mut().for_each(|p| drag(p));
         for i in 0..n {
             let next = self.sides[i].next;
             let s = &mut self.sides[i];
@@ -1284,6 +1300,7 @@ impl Sheet {
                 }
             }
         }
+        onto(&self.sides, &mut self.lines, &mut gaps);
     }
 
     fn triangulate(&mut self, set: &Settings, cells: &mut Vec<Cell>) -> Result<Vec<[usize; 4]>, String> {
@@ -1307,12 +1324,19 @@ impl Sheet {
         // Outline first: it must never be cut by anything else.
         let mut rim: std::collections::HashSet<(FixedVertexHandle, FixedVertexHandle)> = Default::default();
         let mut whole = true;
+        let mut stand: Vec<(Grid, P2)> = vec![];
         for (i, s) in self.sides.iter().enumerate() {
             // The line across a part ends on a side, but rounding puts it a hair inside or outside.
             // Unless the side has a corner there, a line from outside would cross it and be lost.
             let ends = self.lines.iter().flatten().filter(|p| off(**p, s.a, s.b) < 5.0 * SNAP).map(|p| dot(sub(*p, s.a), s.dir));
             let mut nodes = s.nodes.clone();
-            nodes.extend(ends.filter(|t| s.nodes.iter().all(|x| (x - t).abs() > 5.0 * SNAP)).collect::<Vec<_>>());
+            // A node that close to it takes its place: two would leave the line beside the one where copper parts.
+            for t in ends {
+                match s.nodes.iter().find(|x| (*x - t).abs() < FLAT) {
+                    Some(x) => stand.push((key(s.at(t)), s.at(*x))),
+                    None => nodes.push(t),
+                }
+            }
             nodes.sort_by(f64::total_cmp);
             let h = nodes.iter().map(|t| put(&mut cdt, s.at(*t))).collect::<Result<Vec<_>, _>>()?;
             for w in h.windows(2).filter(|w| w[0] != w[1]) {
@@ -1330,8 +1354,9 @@ impl Sheet {
                 }
             }
         }
+        let close = |p: P2| stand.iter().find(|(k, _)| { let q = key(p); (k.0 - q.0).abs().max((k.1 - q.1).abs()) <= 5 }).map_or(p, |x| x.1);
         for l in &self.lines {
-            let h = l.iter().map(|p| put(&mut cdt, *p)).collect::<Result<Vec<_>, _>>()?;
+            let h = l.iter().map(|p| put(&mut cdt, close(*p))).collect::<Result<Vec<_>, _>>()?;
             for w in h.windows(2).filter(|w| w[0] != w[1]) {
                 if cdt.can_add_constraint(w[0], w[1]) {
                     cdt.add_constraint(w[0], w[1]);
@@ -1544,6 +1569,11 @@ impl Sheet {
         self.pos = cdt.vertices().map(|v| [v.position().x, v.position().y]).collect();
         self.node = alias.into_iter().map(|(k, h)| (k, h.index())).collect();
         self.node.extend(self.pos.iter().enumerate().map(|(i, p)| (key(*p), i)));
+        for p in self.lines.iter().flatten() {
+            if let Some(i) = self.node.get(&key(close(*p))).copied() {
+                self.node.entry(key(*p)).or_insert(i);
+            }
+        }
         // Points this close are one point; triangles between them vanish.
         let mut one: Vec<usize> = (0..self.pos.len()).collect();
         let mut bins: HashMap<Grid, Vec<usize>> = HashMap::new();
@@ -1915,6 +1945,16 @@ fn bridge(d: &Design, drawn: &mut Drawn, layer: usize, from: P2, to: P2, room: f
         return Err(format!("from and to must be at least {} apart", d.unit.len(0.02)));
     }
     let dir = [dir[0] / len, dir[1] / len];
+    // Coordinates are mostly rounded, so an end meant to be on the edge, or in the middle of it, is there.
+    let meant = |p: P2, d: &Design, drawn: &mut Drawn| -> Result<P2, String> {
+        let (a, b) = landing(d, drawn, layer, p)?;
+        let (mid, e) = ([0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])], sub(b, a));
+        let t = cross(sub(a, p), e) / cross(dir, e);
+        Ok(if dist(p, mid) < 0.01 { mid } else if t.abs() < 0.02 { along(p, dir, t) } else { p })
+    };
+    let (from, to) = (meant(from, d, drawn)?, meant(to, d, drawn)?);
+    let (len, dir) = (dist(from, to), sub(to, from));
+    let dir = [dir[0] / len, dir[1] / len];
     let n = [-dir[1], dir[0]];
     let (mut wide, mut ends) = (f64::MAX, vec![]);
     for p in [from, to] {
@@ -1923,32 +1963,103 @@ fn bridge(d: &Design, drawn: &mut Drawn, layer: usize, from: P2, to: P2, room: f
         wide = wide.min(2.0 * ta.abs().min(tb.abs()).max(0.05));
         ends.push((a, b));
     }
-    // Other copper beside the gap, such as a pour cut out around the part, must not touch the bridge.
-    let mut room = room;
-    for l in &drawn[&layer] {
-        for (i, a) in l.iter().enumerate() {
-            let b = &l[(i + 1) % l.len()];
-            if ends.contains(&(*a, *b)) {
-                continue;
+    // Copper of either end may go on into the gap, such as a trace that leaves its pad below the part. The
+    // middle of what is bare is where the two sides part.
+    // For a part at a slant to both edges, all this runs along them: `lean` is how far forward per step aside.
+    let slope = |(a, b): &(P2, P2)| { let e = sub(*b, *a); dot(e, dir) / dot(e, n) };
+    let (k0, k1) = (slope(&ends[0]), slope(&ends[1]));
+    let lean = if k0.abs().max(k1.abs()) < 2.0 && (k0 - k1).abs() < 0.3 { 0.5 * (k0 + k1) } else { 0.0 };
+    let place = |p: P2| { let t = dot(sub(p, from), n); (dot(sub(p, from), dir) - lean * t, t) };
+    let loops = &drawn[&layer];
+    let size: Vec<f64> = loops.iter().map(|l| (0..l.len()).map(|i| cross(l[i], l[(i + 1) % l.len()])).sum()).collect();
+    // A hole belongs to the smallest piece around it.
+    let piece: Vec<usize> = (0..loops.len()).map(|i| if size[i] > 0.0 { i } else { (0..loops.len()).filter(|k| size[*k] > -size[i] && inside(&loops[*k], loops[i][0])).min_by(|a, b| size[*a].total_cmp(&size[*b])).unwrap_or(i) }).collect();
+    let home = [0, 1].map(|k| loops.iter().position(|l| l.contains(&ends[k].0) && l.contains(&ends[k].1)).map(|i| piece[i]));
+    // Both ends may be on one piece, as in a power divider. Then copper in the gap belongs to the end that is
+    // nearer along the outline.
+    let loop_of = [0, 1].map(|k| loops.iter().position(|l| l.contains(&ends[k].0) && l.contains(&ends[k].1)));
+    let first = |k: usize| loop_of[k].and_then(|l| loops[l].iter().position(|p| *p == ends[k].0)).unwrap_or(0);
+    let same = home[0] == home[1];
+    let run: Vec<f64> = match loop_of[0].filter(|_| same && loop_of[0] == loop_of[1]) {
+        Some(l) => std::iter::once(0.0).chain((0..loops[l].len()).scan(0.0, |r, i| { *r += dist(loops[l][i], loops[l][(i + 1) % loops[l].len()]); Some(*r) })).collect(),
+        None => vec![],
+    };
+    let way = |i: usize, k: usize| { let (d, all) = ((run[i] - run[first(k)]).abs(), run[run.len() - 1]); d.min(all - d) };
+    let (lo, hi) = (0.05 * len, 0.95 * len);
+    // The middle of what is bare within `by` of the line between the ends, with a little on both sides of it,
+    // and the room there.
+    let fit = |by: f64| {
+        let mut bare = [0.0, len];
+        for (k, l) in loops.iter().enumerate().filter(|(k, _)| home.contains(&Some(piece[*k])) && (!same || !run.is_empty() && loop_of[0] == Some(*k))) {
+            for (i, a) in l.iter().enumerate() {
+                let b = l[(i + 1) % l.len()];
+                let ((sa, ta), (sb, tb)) = (place(*a), place(b));
+                // The stretch of this edge that is that near.
+                let cut = |t: f64| sa + (sb - sa) * (t - ta) / (tb - ta);
+                let (s0, s1) = if ta.min(tb) > by || ta.max(tb) < -by || ta == tb && by == 0.0 || by > 0.0 && ends.contains(&(*a, b)) {
+                    continue;
+                } else if ta == tb {
+                    (sa, sb)
+                } else {
+                    (cut(ta.clamp(-by, by)), cut(tb.clamp(-by, by)))
+                };
+                let mine = if same { way(i, 0) < way(i, 1) } else { home[0] == Some(piece[k]) };
+                for s in [s0, s1].into_iter().filter(|s| *s > lo && *s < hi) {
+                    if mine { bare[0] = bare[0].max(s) } else { bare[1] = bare[1].min(s) }
+                }
             }
-            // The stretch of this edge next to the gap, less a little at both ends of it.
-            let ((sa, ta), (sb, tb)) = ((dot(sub(*a, from), dir), dot(sub(*a, from), n)), (dot(sub(*b, from), dir), dot(sub(*b, from), n)));
-            let (lo, hi) = (0.05 * len, 0.95 * len);
-            if sa.max(sb) <= lo || sa.min(sb) >= hi || ta * tb <= 0.0 {
-                continue;
+        }
+        let (mid, band) = if bare[1] - bare[0] > 0.02 { (0.5 * (bare[0] + bare[1]), 0.1 * (bare[1] - bare[0])) } else { (0.5 * len, 0.1 * len) };
+        // Other copper beside the gap, such as a pour cut out around the part, must not touch the bridge.
+        let mut room = room;
+        // Nor may the line across it run into the edges that it starts from, when the part is at a slant to them.
+        for ((a, b), s) in ends.iter().zip([0.0, len]) {
+            let ((sa, ta), (sb, tb)) = (place(*a), place(*b));
+            // Not one that it leaves sideways, such as the end of a trace with the ground point beside it.
+            if (sb - sa).abs() < 4.0 * (tb - ta).abs() {
+                room = room.min(0.6 * ((mid - s) * (tb - ta) / (sb - sa)).abs());
             }
-            let at = |s: f64| if (sb - sa).abs() < 1e-9 { ta.abs().min(tb.abs()) } else { (ta + (tb - ta) * (s - sa) / (sb - sa)).abs() };
-            let near = at(sa.min(sb).max(lo)).min(at(sa.max(sb).min(hi)));
-            room = room.min((1.7 * near).max(0.3 * wide));
+        }
+        for (l, p) in loops.iter().zip(&piece) {
+            for (i, a) in l.iter().enumerate() {
+                let b = &l[(i + 1) % l.len()];
+                if ends.contains(&(*a, *b)) {
+                    continue;
+                }
+                // The stretch of this edge next to the gap, less a little at both ends of it.
+                let ((sa, ta), (sb, tb)) = (place(*a), place(*b));
+                let least = |lo: f64, hi: f64, any: bool| {
+                    if sa.max(sb) <= lo || sa.min(sb) >= hi || ta * tb <= 0.0 && !any {
+                        return f64::INFINITY;
+                    }
+                    let at = |s: f64| if (sb - sa).abs() < 1e-9 { ta.abs().min(tb.abs()) } else { (ta + (tb - ta) * (s - sa) / (sb - sa)).abs() };
+                    1.7 * at(sa.min(sb).max(lo)).min(at(sa.max(sb).min(hi)))
+                };
+                // The ends' own copper may touch the bridge, but not where its two sides part.
+                let near = least(lo, hi, false);
+                room = room.min(if home.contains(&Some(*p)) { near.max(0.3 * wide).min(least(mid - band, mid + band, true)) } else { near });
+            }
+        }
+        (mid, room)
+    };
+    let (mut mid, mut room) = fit(0.0);
+    // Copper that passes close by the line takes all the room there, so look for a place clear of it.
+    if room < 0.3 * wide {
+        let other = fit(0.15 * wide);
+        if other.1 > room {
+            (mid, room) = other;
         }
     }
     // A bridge a little narrower than its trace leaves steps that the mesh evens out, past the ends of
     // the cut where the part sits: copper then closed around it. So as wide as the trace, or clearly less.
     let w = if 2.0 * len >= 0.8 * wide && room >= wide { wide } else { (2.0 * len).min(room).min(0.8 * wide) };
-    let q = |s: f64, t: f64| snap([from[0] + dir[0] * s + n[0] * t * w / 2.0, from[1] + dir[1] * s + n[1] * t * w / 2.0]);
+    let q = |s: f64, t: f64| {
+        let (s, t) = (s + lean * t * w / 2.0, t * w / 2.0);
+        snap([from[0] + dir[0] * s + n[0] * t, from[1] + dir[1] * s + n[1] * t])
+    };
     // Overlap the landings a little so the union is watertight.
     let o = 0.01;
-    Ok((vec![q(-o, -1.0), q(len + o, -1.0), q(len + o, 1.0), q(-o, 1.0)], [q(len / 2.0, -1.0), q(len / 2.0, 1.0)]))
+    Ok((vec![q(-o, -1.0), q(len + o, -1.0), q(len + o, 1.0), q(-o, 1.0)], [q(mid, -1.0), q(mid, 1.0)]))
 }
 
 /// What `warm` found out about each via, and how many pieces of copper were left out.
@@ -2350,7 +2461,8 @@ pub fn build(d: &Design, r: &Region, set: &Settings, seeds: &[usize]) -> Result<
             let barrel = |m: P2| d.vias.iter().any(|v| dist(v.at, m) < 0.6 * v.drill);
             let bare = pts.windows(2).map(|w| along([0.5 * (w[0][0] + w[1][0]), 0.5 * (w[0][1] + w[1][1])], inward, 0.01)).find(|m| s.under(*m).is_none() && !barrel(*m));
             if let Some(m) = bare {
-                return Err(format!("port {}: its ref {} has no copper under the trace end at {}; a port needs ground below its whole width", p.id, d.stack.name(back), d.unit.at(m)));
+                let none = if s.ops.is_empty() { format!(". Nothing is drawn on {0}: if it is all ground, give it \"plane\": true in the stackup", d.stack.name(back)) } else { String::new() };
+                return Err(format!("port {}: its ref {} has no copper under the trace end at {}; a port needs ground below its whole width{none}", p.id, d.stack.name(back), d.unit.at(m)));
             }
             // Where ground ends level with the port, the wall stands on its edge. Nodes of that edge's own
             // would cut the wall's cells in two.
@@ -2509,6 +2621,8 @@ pub fn build(d: &Design, r: &Region, set: &Settings, seeds: &[usize]) -> Result<
     }
     let mut edges: Vec<_> = meet.into_iter().collect();
     edges.sort_by_key(|e| e.0);
+    // Of each gap, the edges on its middle with the cells on both sides, and what cells the edges next to it join.
+    let mut middle: Vec<(Vec<(usize, usize, usize)>, Vec<(usize, usize)>)> = vec![Default::default(); gaps.len()];
     for (e, list) in edges {
         let first = mesh.bases.len();
         for b in &list[1..] {
@@ -2519,41 +2633,80 @@ pub fn build(d: &Design, r: &Region, set: &Settings, seeds: &[usize]) -> Result<
                 mesh.ports[*p].extend(first..mesh.bases.len());
             }
         }
-        // Gap across a bridge: orient every basis from `from` to `to`.
-        let s = &sheets[e.0];
-        for (g, (sheet, line, dir)) in gaps.iter().enumerate() {
-            let on = |i: usize| {
-                let (q, l) = (sub(s.pos[i], line[0]), sub(line[1], line[0]));
-                let len = l[0].hypot(l[1]);
-                // Points of the line may have merged with one of the outline up to `FLAT` away.
-                let near = FLAT + 5.0 * SNAP;
-                cross(l, q).abs() < near * len && dot(q, l) > -near * len && dot(q, l) < len * (len + near)
-            };
-            if *sheet == e.0 && list.len() == 2 && on(e.1) && on(e.2) {
-                let (ca, cb) = (mesh.cells[list[0].cell].center, mesh.cells[list[1].cell].center);
-                if dot(sub([cb[0], cb[1]], [ca[0], ca[1]]), *dir) < 0.0 {
-                    mesh.bases[first] = Basis { a: list[1], b: Some(list[0]) };
-                }
-                if g < d.parts.len() {
-                    mesh.parts[g].push(first);
-                } else {
-                    let p = d.ports.iter().enumerate().filter(|(_, p)| matches!(p.back, Return::Point(_))).nth(g - d.parts.len()).unwrap().0;
-                    mesh.ports[p].push(first);
-                }
+        for (g, (sheet, line, _)) in gaps.iter().enumerate().filter(|g| g.1.0 == e.0) {
+            let (q, l) = (|i: usize| sub(sheets[*sheet].pos[i], line[0]), sub(line[1], line[0]));
+            let len = l[0].hypot(l[1]);
+            let on = |i: usize| cross(l, q(i)).abs() < NEAR * len && dot(q(i), l) > -NEAR * len && dot(q(i), l) < len * (len + NEAR);
+            match (on(e.1), on(e.2)) {
+                (true, true) if list.len() == 2 => middle[g].0.push((first, list[0].cell, list[1].cell)),
+                (true, false) | (false, true) => middle[g].1.extend(list.windows(2).map(|w| (w[0].cell, w[1].cell))),
+                _ => {}
             }
         }
     }
+    let coplanar: Vec<usize> = (0..d.ports.len()).filter(|p| matches!(d.ports[*p].back, Return::Point(_))).collect();
+    for (g, (met, tied)) in middle.iter().enumerate() {
+        let (_, line, dir) = &gaps[g];
+        let side = |c: usize| {
+            let (c, l) = (&mesh.cells[c], sub(line[1], line[0]));
+            let by = |p: &P3| cross(l, sub([p[0], p[1]], line[0])) / l[0].hypot(l[1]) * cross(l, *dir).signum();
+            // Also a strip as thin that the line runs along, in a gap of a few micrometres.
+            if c.v.iter().all(|p| by(p).abs() < NEAR) || by(&c.center).abs() < 0.2 * NEAR { 0.0 } else { c.area * by(&c.center).signum() }
+        };
+        let on = across(met, tied, side);
+        for (i, ahead) in &on {
+            let b = &mut mesh.bases[*i];
+            if let (false, Some(x)) = (ahead, b.b) {
+                *b = Basis { a: x, b: Some(b.a) };
+            }
+        }
+        let list = if g < d.parts.len() { &mut mesh.parts[g] } else { &mut mesh.ports[coplanar[g - d.parts.len()]] };
+        list.extend(on.iter().map(|x| x.0));
+    }
     // Without a basis across its gap, a part would be a short and a port would see an open end.
-    let coplanar = (0..d.ports.len()).filter(|p| matches!(d.ports[*p].back, Return::Point(_)));
-    for ((sheet, line, _), (what, on)) in gaps.iter().zip(&bridges).zip(mesh.parts.iter().chain(coplanar.map(|p| &mesh.ports[p]))).map(|((g, b), on)| (g, (&b.0, on))) {
+    for ((sheet, line, _), (what, on)) in gaps.iter().zip(&bridges).zip(mesh.parts.iter().chain(coplanar.iter().map(|p| &mesh.ports[*p]))).map(|((g, b), on)| (g, (&b.0, on))) {
         if *sheet != usize::MAX && on.is_empty() {
-            return Err(format!("{what}: could not connect it at {}; check that copper ends on both sides of its gap", d.unit.at(line[0])));
+            return Err(format!("{what}: could not connect it at {}; check that copper ends on both sides of its gap, and that it runs straight across", d.unit.at(line[0])));
         }
     }
     if let Some((a, b)) = joined(d, r, &mesh, !set.thrift)? {
         return Err(format!("the mesh joins copper at {} and {} that is apart, a fault of this program; a slightly different to_ghz or fidelity should get around it", d.unit.at(a), d.unit.at(b)));
     }
     Ok(mesh)
+}
+
+/// The edges where current passes the middle of a bridge, each with whether it runs from `a` to `b` of its
+/// basis as the part does. Of all edges on that line, `met`, some do not count: flat triangles on it have other
+/// edges there, which the same current would pass again, and an edge at the end of the line may have the same
+/// copper on both sides. So what matters is which side the cells belong to, as joined by the edges `tied` next
+/// to the line. `side` is the area of a cell, below zero before the line and nothing on it.
+fn across(met: &[(usize, usize, usize)], tied: &[(usize, usize)], side: impl Fn(usize) -> f64) -> Vec<(usize, bool)> {
+    let mut of: HashMap<usize, usize> = HashMap::new();
+    let mut up: Vec<usize> = vec![];
+    let mut sum: Vec<f64> = vec![];
+    for c in met.iter().flat_map(|m| [m.1, m.2]).chain(tied.iter().flat_map(|t| [t.0, t.1])) {
+        of.entry(c).or_insert_with(|| {
+            up.push(up.len());
+            sum.push(side(c));
+            up.len() - 1
+        });
+    }
+    for (a, b) in tied {
+        let (a, b) = (root(&mut up, of[a]), root(&mut up, of[b]));
+        if a != b {
+            up[a] = b;
+            sum[b] += sum[a];
+        }
+    }
+    let ends: Vec<(usize, usize)> = met.iter().map(|m| (root(&mut up, of[&m.1]), root(&mut up, of[&m.2]))).collect();
+    // Flat cells go with the side they touch, those before the line first, so the part sits beyond them.
+    let mut flat: Vec<usize> = ends.iter().flat_map(|e| [e.0, e.1]).filter(|i| sum[*i] == 0.0).collect();
+    for from in [-1.0, 1.0] {
+        while let Some(k) = flat.iter().position(|i| ends.iter().any(|e| e.0 == *i && sum[e.1] * from > 0.0 || e.1 == *i && sum[e.0] * from > 0.0)) {
+            sum[flat.swap_remove(k)] = from * f64::MIN_POSITIVE;
+        }
+    }
+    met.iter().zip(ends).filter(|(_, e)| sum[e.0] * sum[e.1] < 0.0).map(|(m, e)| (m.0, sum[e.0] < 0.0)).collect()
 }
 
 /// Two points of copper that are apart in the drawing but joined in the mesh, other than by ports and
@@ -2821,6 +2974,13 @@ mod tests {
                 {"layer": "top", "net": "B", "path": [[3.369638, 1.479168], [6.64771, 2.918141]], "width": 0.1}], "parts": [{"name": "P", "layer": "top", "from": [3.278072, 1.438973], "to": [3.369638, 1.479168], "r": 0}]}))),
             ("part beside other copper", on(0.035, 3.66, 0.1, 6.0, json!({"copper": [line(4.95, 0.22), {"layer": "top", "net": "B", "path": [[5.05, 0], [10, 0]], "width": 0.22}, {"layer": "top", "net": "GND", "rect": [0.79, 0.16, 1.39, 1.36]}],
                 "parts": [{"name": "P", "layer": "top", "from": [4.95, 0], "to": [5.05, 0], "r": 25}]}))),
+            // A bridge wider than the gap that is left of the trace below it joined both sides through that trace.
+            ("trace with a gap below a part", on(0.035, 4.5, 0.93, 3.0, json!({"copper": [{"layer": "top", "net": "RF", "path": [[0, 0], [9.1, 0]], "width": 1.75}, {"layer": "top", "net": "B", "path": [[10.9, 0], [20, 0]], "width": 1.75},
+                {"layer": "top", "net": "X", "path": [[10, -5], [10, -0.22]], "width": 0.2}, {"layer": "top", "net": "X", "path": [[10, 0.22], [10, 5]], "width": 0.2}], "parts": [{"name": "P", "layer": "top", "from": [9.1, 0], "to": [10.9, 0], "r": 100}]}))),
+            // A trace that leaves its pad below the part, past the middle of the gap, had copper on both sides of it.
+            ("own trace below a part", on(0.035, 4.5, 0.93, 3.0, json!({"copper": [{"layer": "top", "net": "RF", "path": [[0, 0], [9.1, 0]], "width": 1.75}, {"layer": "top", "net": "B", "rect": [10.9, -0.875, 12, 0.875]}, {"layer": "top", "net": "B", "path": [[11.4, 0], [9.9, 0], [9.9, 5]], "width": 0.3}],
+                "parts": [{"name": "P", "layer": "top", "from": [9.1, 0], "to": [10.9, 0.5], "r": 100}]}))),
+            ("trace that turns back in a pour", on(0.035, 4.5, 0.93, 3.0, json!({"copper": [{"layer": "top", "net": "GND", "pour": true, "clear": 0.2, "rect": [0.5, -7, 28, 7]}, {"layer": "top", "net": "RF", "path": [[0, 0], [14, 0], [11, 0], [11, 3.5], [20, 3.5]], "width": 0.3}]}))),
             ("spike in a pour", on(0.07, 2.2, 0.2, 10.0, json!({"copper": [{"layer": "top", "net": "RF", "poly": [[8.55, -0.01], [7.11, -0.6], [8.34, -1.55]]}, pour(0.06, 10.33)]}))),
             ("spike by a line in a pour", on(0.035, 3.0, 0.254, 3.0, json!({"copper": [line(10.98, 0.64), {"layer": "top", "net": "B", "poly": [[5.02, 1.2], [6.03, 0.43], [6.8, 1.44]]}, pour(0.05, 10.98)]}))),
             ("round pad in a pour", on(0.07, 2.2, 0.1, 10.0, json!({"copper": [{"layer": "top", "net": "B", "circle": [5.91, 2.65, 0.3]}, pour(0.12, 9.0)]}))),
@@ -2870,6 +3030,93 @@ mod tests {
                 "ports": [{"id": 1, "at": [-8, 0], "layer": "top", "ref": "gnd"}, {"id": 2, "at": [8, 0], "layer": "top", "ref": "gnd"}], "sweep": {"from_ghz": 1.9, "to_ghz": 4.2}})).unwrap();
             let bad = at_every_size(&d);
             assert!(bad.is_empty(), "{w}: {}", bad.join("\n"));
+        }
+    }
+
+    /// The current crosses the gap of a part once. A flat triangle on the middle of the bridge put two edges in
+    /// series there, and 100 ohm counted as 400.
+    #[test]
+    fn a_part_counts_once() {
+        let d = Design::parse(&json!({"stackup": [{"copper": "top", "t": 0.035}, {"er": 4.5, "h": 0.93}, {"copper": "bottom", "plane": true, "net": "GND"}],
+            "copper": [{"layer": "top", "net": "GND", "pour": true, "clear": 0.2, "poly": [[27.8, 11.7422], [27.8, 0], [0.2, 0], [0.2, 11.7422]]},
+                {"layer": "top", "net": "A", "path": [[13.5583, 4.4121], [13.5583, 7.2665], [7.4, 7.2665], [3, 4.522]], "width": 0.2}, {"layer": "top", "net": "Z", "path": [[14.4417, 4.9221], [15.3972, 5.8776], [25, 7.2422]], "width": 0.2},
+                {"layer": "top", "net": "A", "poly": [[13.1645, 4.5543], [13.6322, 4.8243], [13.9522, 4.27], [13.4845, 4]]}, {"layer": "top", "net": "Z", "poly": [[14.0478, 5.0643], [14.5155, 5.3343], [14.8355, 4.78], [14.3678, 4.51]]}],
+            "parts": [{"name": "R1", "layer": "top", "from": [13.8042, 4.5263], "to": [14.2078, 4.7871], "r": 100}],
+            "ports": [{"id": 1, "at": [25, 7.2422], "layer": "top", "ref": "bottom"}], "sweep": {"from_ghz": 0.1, "to_ghz": 1}})).unwrap();
+        let wave = 299.79 / 4.5f64.sqrt();
+        for cells in [0.2, 0.5, 1.0, 2.0, 4.0, 10.0, 18.0, 24.0, 39.0, 60.0] {
+            for thrift in [false, true] {
+                let m = build(&d, &regions(&d)[0], &Settings { hmax: wave / cells, wave, strip: 0.15, barrel: 4, thrift }, &[]).unwrap();
+                let edges: Vec<Vec<P2>> = m.parts[0].iter().map(|b| {
+                    let (x, y) = (&m.cells[m.bases[*b].a.cell].v, &m.cells[m.bases[*b].b.as_ref().unwrap().cell].v);
+                    x.iter().filter(|q| y.contains(q)).map(|q| [q[0], q[1]]).collect()
+                }).collect();
+                let at = |q: P2| dot(sub(q, [14.006, 4.6567]), [-0.5427, 0.8399]);
+                let (lo, hi) = edges.iter().flatten().fold((f64::MAX, f64::MIN), |r, q| (r.0.min(at(*q)), r.1.max(at(*q))));
+                let sum: f64 = edges.iter().map(|e| (at(e[0]) - at(e[1])).abs()).sum();
+                assert!(hi > lo && sum < 1.001 * (hi - lo), "at {cells} {thrift}: {edges:?}");
+            }
+        }
+    }
+
+    /// The same for ends that are a few micrometres off the edge or its middle, as rounded coordinates are, and
+    /// for parts at a slant or with a trace of their own in the gap: the mesh is in two pieces but for the part,
+    /// and each edge of the part joins them the same way round.
+    #[test]
+    fn a_part_sits_between_two_sides() {
+        let line = |net: &str, x0: f64, x1: f64, y: f64, w: f64| json!({"layer": "top", "net": net, "path": [[x0, y], [x1, y]], "width": w});
+        let pair = |w: f64, g: f64, y: f64| vec![line("A", -5.0, -g / 2.0, 0.0, w), line("B", g / 2.0, 5.0, y, w)];
+        let with = |mut c: Vec<serde_json::Value>, more: serde_json::Value| { c.push(more); c };
+        let cases = [
+            ("end 2.5 um inside", pair(1.5, 1.0, 0.0), [-0.4975, 0.0], [0.5, 0.0]),
+            ("1 um off the middle", pair(1.5, 1.0, 0.0), [-0.5, 0.001], [0.5, 0.001]),
+            ("3 um off both ways", pair(0.3, 0.3, 0.0), [-0.153, 0.003], [0.147, -0.002]),
+            ("spur at the end", pair(0.5, 0.15, 0.01), [-0.075, -0.04], [0.075, 0.15]),
+            ("steep slant", pair(1.5, 0.3, 0.0), [-0.15, -0.4], [0.15, 0.3]),
+            ("gap of 50 um", pair(1.0, 0.05, 0.0), [-0.025, 0.05], [0.025, -0.04]),
+            ("trace close to the part", with(pair(1.5, 2.0, 0.0), json!({"layer": "top", "net": "B", "path": [[1.1, 0.2], [-0.3, 0.2], [-0.3, 2.0]], "width": 0.35})), [-1.0, 0.0], [1.0, 0.0]),
+        ];
+        for (what, copper, from, to) in cases {
+            let d = Design::parse(&json!({"stackup": [{"copper": "top"}, {"er": 4.3, "h": 0.8}, {"copper": "gnd", "plane": true}], "copper": copper, "parts": [{"name": "R1", "layer": "top", "from": from, "to": to, "r": 100}],
+                "ports": [{"id": 1, "at": [-5, 0], "layer": "top", "ref": "gnd"}, {"id": 2, "at": [5, if what.starts_with("spur") { 0.01 } else { 0.0 }], "layer": "top", "ref": "gnd"}], "sweep": {"from_ghz": 0.1, "to_ghz": 1}})).unwrap();
+            let wave = 299.79 / 4.3f64.sqrt();
+            for cells in [0.5, 1.0, 2.0, 5.0, 18.0, 24.0, 60.0, 180.0] {
+                let m = build(&d, &regions(&d)[0], &Settings { hmax: wave / cells, wave, strip: 0.15, barrel: 4, thrift: false }, &[]).unwrap_or_else(|e| panic!("{what} at {cells}: {e}"));
+                let mut up: Vec<usize> = (0..m.cells.len()).collect();
+                for (_, b) in m.bases.iter().enumerate().filter(|(i, _)| !m.parts[0].contains(i)) {
+                    if let Some(o) = &b.b {
+                        let (x, y) = (root(&mut up, b.a.cell), root(&mut up, o.cell));
+                        up[x] = y;
+                    }
+                }
+                let sides: std::collections::HashSet<(usize, usize)> = m.parts[0].iter().map(|b| (root(&mut up, m.bases[*b].a.cell), root(&mut up, m.bases[*b].b.unwrap().cell))).collect();
+                assert!(sides.len() == 1 && sides.iter().all(|s| s.0 != s.1), "{what} at {cells}: {sides:?}");
+            }
+        }
+    }
+
+    /// Where both ends are on one piece, a trace that reaches into the gap belongs to the end it comes from.
+    /// Cut on its other side, it was a short across the part.
+    #[test]
+    fn a_part_within_a_loop_is_not_shorted() {
+        let mut copper = vec![json!({"layer": "top", "net": "A", "rect": [-1.5, -0.7, -0.5, 0.7]}), json!({"layer": "top", "net": "A", "rect": [0.5, -0.7, 1.5, 0.7]}), json!({"layer": "top", "net": "A", "path": [[-1.3, 0], [-1.3, 9], [1.3, 9], [1.3, 0]], "width": 0.3})];
+        let cut = |copper: &[serde_json::Value]| {
+            let d = Design::parse(&json!({"stackup": [{"copper": "top"}, {"er": 4.3, "h": 0.8}, {"copper": "gnd", "plane": true}], "copper": copper, "parts": [{"name": "R1", "layer": "top", "from": [-0.5, 0], "to": [0.5, 0], "r": 100}],
+                "ports": [{"id": 1, "at": [-1.5, 0], "layer": "top", "ref": "gnd"}]})).unwrap();
+            bridge(&d, &mut Drawn::new(), 0, d.parts[0].from, d.parts[0].to, f64::INFINITY).unwrap().1.map(|p| p[0])
+        };
+        assert_eq!(cut(&copper), [0.0; 2]);
+        copper.push(json!({"layer": "top", "net": "A", "path": [[1, 0.2], [-0.1, 0.2], [-0.1, -1.7]], "width": 0.15}));
+        assert!(cut(&copper).iter().all(|x| (-0.45..-0.2).contains(x)), "{:?}", cut(&copper));
+    }
+
+    /// A pour keeps off the inner corner of a bend, also where that reaches past a last leg shorter than it.
+    #[test]
+    fn pours_keep_off_short_legs() {
+        for leg in [0.1, 0.2, 0.3, 0.45, 0.6, 1.0] {
+            let d = Design::parse(&json!({"stackup": [{"copper": "top"}, {"er": 4.3, "h": 0.8}, {"copper": "gnd", "plane": true}], "copper": [{"layer": "top", "net": "GND", "pour": true, "clear": 0.15, "rect": [-7, -4, 4, 4]}, {"layer": "top", "net": "RF", "path": [[-6, 0], [0, 0], [0, leg]], "width": 1}],
+                "ports": [{"id": 1, "at": [-6, 0], "layer": "top", "ref": "gnd"}]})).unwrap();
+            assert_eq!(outline(&d.layer_ops(0), &[]).unwrap().len(), 3, "leg of {leg}");
         }
     }
 

@@ -9,7 +9,7 @@
       "required": ["stackup", "f_ghz", "lines"],
       "properties": {
         "stackup": {
-          "description": "Layers from top to bottom, or a handle (s_...) from an earlier result, or a path to a JSON design file. Copper: {\"copper\":\"top\",\"t\":0.035,\"plane\":true if solid ground,\"rough_um\":RMS roughness}. Dielectric: {\"er\":4.3,\"tand\":0.02,\"at_ghz\":1,\"h\":0.2}; add \"mask\":true for solder mask. Example: [{\"copper\":\"top\"},{\"er\":4.3,\"tand\":0.02,\"h\":0.2},{\"copper\":\"gnd\",\"plane\":true}]",
+          "description": "Layers from top to bottom, or a handle (s_...) from an earlier result, or the path of a JSON file with them or with a design. Copper: {\"copper\":\"top\",\"t\":0.035,\"plane\":true if solid ground,\"rough_um\":RMS roughness}. Dielectric: {\"er\":4.3,\"tand\":0.02,\"at_ghz\":1,\"h\":0.2}; add \"mask\":true for solder mask. Example: [{\"copper\":\"top\"},{\"er\":4.3,\"tand\":0.02,\"h\":0.2},{\"copper\":\"gnd\",\"plane\":true}]",
           "anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "object"}}]
         },
         "f_ghz": {"type": "number", "description": "Frequency for loss and electrical length"},

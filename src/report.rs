@@ -9,7 +9,11 @@ pub fn report(what: &str, note: &str) -> Result<String, String> {
     let design = match &result {
         Some(r) => store::get(r["design"].as_str().unwrap_or(""))?,
         None if store::is_id(what, 'd') => store::get(what)?,
-        None => design::read(what)?,
+        None => {
+            let mut d = design::read(what)?;
+            tools::fill_stackup(&mut d, Some(what))?;
+            d
+        }
     };
     let handle = store::id('d', &design);
     let all = json!({

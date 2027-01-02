@@ -14,6 +14,7 @@ mod far;
 mod fill;
 mod gpu;
 mod green;
+mod import;
 mod known;
 mod line;
 mod loops;
@@ -49,6 +50,7 @@ const USAGE: &str = "yaems: RF simulation for PCBs, built for agents
   yaems <tool> [args.json]  run line, simulate, optimize, query or dc; reads stdin without a file
   yaems simulate board.json the same with a bare design instead of arguments; also for dc
   yaems <tool> --help       what it does and which arguments it takes
+  yaems import board ...    make a design of a KiCad or tscircuit board; alone it tells more
   yaems format              the full guide to designs and arguments
   yaems report <design.json, d_... or r_...> \"what went wrong\"
                             write a file that lets others repeat a problem; sends nothing
@@ -66,6 +68,11 @@ fn main() -> ExitCode {
             mcp::serve();
             return ExitCode::SUCCESS;
         }
+        ["import", ref rest @ ..] => match import::import(rest) {
+            Ok(code) => return code,
+            Err(e) => Err(e),
+        },
+        ["help", "import"] => import::import(&[]).map(|_| String::new()),
         [] | ["help" | "-h" | "--help"] => Ok(USAGE.into()),
         [what, "help" | "-h" | "--help"] | ["help", what] => usage(what),
         ["format"] => Ok(include_str!("../docs/FORMAT.md").trim_end().into()),
@@ -99,7 +106,7 @@ fn is_tool(name: &str) -> bool {
 }
 
 fn unknown(name: &str) -> String {
-    format!("unknown command \"{name}\"; there are mcp, check, line, simulate, optimize, query, dc, format, report and version, and yaems help tells more")
+    format!("unknown command \"{name}\"; there are mcp, check, import, line, simulate, optimize, query, dc, format, report and version, and yaems help tells more")
 }
 
 fn check(args: &[&str]) -> Result<String, String> {
@@ -138,7 +145,10 @@ fn run_tool(name: &str, path: Option<&str>) -> Result<String, String> {
         Some(p) if name == "query" && store::kind(p).is_some() => serde_json::json!({"result": p}),
         Some(p) => match design::read(p)? {
             d if bare(&d) => serde_json::json!({"design": p}),
-            args => args,
+            mut args => {
+                tools::settle_stackup(&mut args, p)?;
+                args
+            }
         },
         None => {
             let mut stdin = std::io::stdin();

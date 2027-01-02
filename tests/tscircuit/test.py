@@ -45,3 +45,12 @@ with tempfile.TemporaryDirectory() as tmp:
     assert [p["name"] for p in d["parts"]] == ["C1"] and [v["net"] for v in d["vias"]] == ["GND"], d
     solve({**d, "ports": d["ports"][:2]}, tmp)
     print("match_2025: read as meant")
+    # The program carries both importers.
+    for script, name, nets in (("tscircuit", HERE / "match.circuit.json", ["J1.1", "J2.1"]), ("kicad", ROOT / "tests/kicad/match.kicad_pcb", ["IN", "OUT"])):
+        ways = [[sys.executable, str(ROOT / f"importers/{script}.py")], [BIN, "import"]]
+        one, two = (subprocess.run([*w, str(name), *nets], capture_output=True, text=True, encoding="utf-8") for w in ways)
+        assert one.returncode == two.returncode == 0 and json.loads(one.stdout) == json.loads(two.stdout) and one.stderr == two.stderr, two.stderr
+        assert "yaems import" in subprocess.run([BIN, "import", str(name), "--help"], check=True, capture_output=True, text=True, encoding="utf-8").stdout
+    wrong = subprocess.run([BIN, "import", str(HERE / "match.circuit.json"), "nothing"], capture_output=True, text=True, encoding="utf-8")
+    assert wrong.returncode == 1 and "there is no net or pad nothing" in wrong.stderr, wrong.stderr
+    print("yaems import: same as the scripts")

@@ -143,6 +143,24 @@ def stackup_of_the_fab():
 
 
 @test
+def stackup_files_with_a_mistake():
+    good = [{"copper": "F.Cu"}, {"er": 3.66, "tand": 0.004, "h": 0.51}, {"copper": "B.Cu"}]
+    with tempfile.TemporaryDirectory() as tmp:
+        fab, link = os.path.join(tmp, "fab.json"), os.path.join(tmp, "link.json")
+        json.dump({"stackup": "fab.json"}, open(link, "w"))
+        open(fab, "w", encoding="utf-8-sig").write(json.dumps(good))
+        assert run(board(ENDS, zone("GND", "B.Cu")), "--stackup", link)[0]["stackup"][1]["h"] == 0.51
+        for text, say in ((json.dumps(good).replace("tand", "tanD"), "tanD is not known"), ("// mine\n[]", "without comments"), (json.dumps({"stackup": "fab.json"}), "takes a list of layers"),
+                          (json.dumps(good[:1] + [{"er": 3, "h": 0.02, "mask": True}] + good[1:]), "first or the last")):
+            open(fab, "w").write(text)
+            try:
+                run(board(ENDS, zone("GND", "B.Cu")), "--stackup", fab)
+                assert False, text
+            except AssertionError as e:
+                assert say in str(e), e
+
+
+@test
 def board_ends_before_its_zones():
     p = [(0, 0), (20, 0), (20, 7), (12, 7), (12, 10), (0, 10)]
     corner = "".join(f"(gr_line (start {a[0]} {a[1]}) (end {b[0]} {b[1]}) (layer Edge.Cuts))" for a, b in zip(p, p[1:] + p[:1]))
