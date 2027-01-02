@@ -1354,8 +1354,8 @@ impl Sheet {
                 }
             }
         }
+        let close = |p: P2| stand.iter().find(|(k, _)| { let q = key(p); (k.0 - q.0).abs().max((k.1 - q.1).abs()) <= 5 }).map_or(p, |x| x.1);
         for l in &self.lines {
-            let close = |p: P2| stand.iter().find(|(k, _)| { let q = key(p); (k.0 - q.0).abs().max((k.1 - q.1).abs()) <= 5 }).map_or(p, |x| x.1);
             let h = l.iter().map(|p| put(&mut cdt, close(*p))).collect::<Result<Vec<_>, _>>()?;
             for w in h.windows(2).filter(|w| w[0] != w[1]) {
                 if cdt.can_add_constraint(w[0], w[1]) {
@@ -1569,6 +1569,11 @@ impl Sheet {
         self.pos = cdt.vertices().map(|v| [v.position().x, v.position().y]).collect();
         self.node = alias.into_iter().map(|(k, h)| (k, h.index())).collect();
         self.node.extend(self.pos.iter().enumerate().map(|(i, p)| (key(*p), i)));
+        for p in self.lines.iter().flatten() {
+            if let Some(i) = self.node.get(&key(close(*p))).copied() {
+                self.node.entry(key(*p)).or_insert(i);
+            }
+        }
         // Points this close are one point; triangles between them vanish.
         let mut one: Vec<usize> = (0..self.pos.len()).collect();
         let mut bins: HashMap<Grid, Vec<usize>> = HashMap::new();
@@ -2661,7 +2666,7 @@ pub fn build(d: &Design, r: &Region, set: &Settings, seeds: &[usize]) -> Result<
     // Without a basis across its gap, a part would be a short and a port would see an open end.
     for ((sheet, line, _), (what, on)) in gaps.iter().zip(&bridges).zip(mesh.parts.iter().chain(coplanar.iter().map(|p| &mesh.ports[*p]))).map(|((g, b), on)| (g, (&b.0, on))) {
         if *sheet != usize::MAX && on.is_empty() {
-            return Err(format!("{what}: could not connect it at {}; check that copper ends on both sides of its gap", d.unit.at(line[0])));
+            return Err(format!("{what}: could not connect it at {}; check that copper ends on both sides of its gap, and that it runs straight across", d.unit.at(line[0])));
         }
     }
     if let Some((a, b)) = joined(d, r, &mesh, !set.thrift)? {
