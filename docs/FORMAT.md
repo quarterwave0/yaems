@@ -23,7 +23,7 @@ Coordinates and sizes of copper, vias, parts and ports, part values and `widen` 
 }
 ```
 
-**stackup**: the layers from top to bottom, or `"fab.json"`, a file that holds this list or a design with it, or a handle `s_...`. A file saves repeating the stackup of your fab in every design; it is looked for beside the design, then in the current folder. Copper: `copper` (name), `t` (default 0.035 mm), `plane` (true = solid infinite ground, costs nothing to simulate; do not also draw it), `net` of a plane (default GND), `rough_um` (RMS). Dielectric: `er`, `h`, optional `tand`, `at_ghz`, `mask`. A mask layer goes outside the copper (first or last in the list) and coats it conformally: `h` over both laminate and copper.
+**stackup**: the layers from top to bottom, or `"fab.json"`, a file that holds this list or a design with it, or a handle `s_...`. A file saves repeating the stackup of your fab in every design; it is looked for beside the file that names it, then in the current folder, and results say which was used. Copper: `copper` (name), `t` (default 0.035 mm), `plane` (true = solid infinite ground, costs nothing to simulate; do not also draw it), `net` of a plane (default GND), `rough_um` (RMS). Dielectric: `er`, `h`, optional `tand`, `at_ghz`, `mask`. A mask layer goes outside the copper (first or last in the list) and coats it conformally: `h` over both laminate and copper.
 
 **copper**: each entry has `layer` (a name or a list of names), usually a `net`, and exactly one of
 - `path` (points) with `width`: square ends exactly at the end points, sharp mitred corners (chamfer a bend with an extra point)

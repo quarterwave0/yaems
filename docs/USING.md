@@ -109,10 +109,12 @@ It prints every guess it made, such as which pads became ports. `--band` is the 
 Most board files do not say what laminate the fab uses. Write it down once, and give it to every import with `--stackup fab.json`:
 
 ```
-[{"copper": "F.Cu", "t": 0.035}, {"er": 4.4, "tand": 0.016, "h": 0.21}, {"copper": "B.Cu", "t": 0.035}]
+[{"copper": "F.Cu", "t": 0.035}, {"er": 4.4, "tand": 0.016, "h": 0.21}, {"copper": "B.Cu", "t": 0.035, "plane": true}]
 ```
 
-Layers count from top to bottom, whatever they are called, so the same file works for KiCad and tscircuit boards. Designs made by hand and the `line` tool take it as well: `"stackup": "fab.json"`, if the layers have the names used there. Any YAEMS design with the right stackup does as well.
+Layers count from top to bottom, whatever they are called, so the same file works for KiCad and tscircuit boards. Any YAEMS design with the right stackup will do, too. An import copies the layers into the design, so after a change to the file, import again.
+
+Designs made by hand and the `line` tool take the same file, as `"stackup": "fab.json"`. They go by the names of the layers in it, and by `plane`, which makes a layer solid ground; an import finds the planes of the board by itself. The file is looked for beside the one that names it, then in the current folder, and every result says which it was. Over MCP, give the whole path.
 
 Two scripts do the work, `kicad.py` and `tscircuit.py` in [importers](../importers), which also run alone. They are apart from the solver on purpose: any other tool can write the same JSON.
 

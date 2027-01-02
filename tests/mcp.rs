@@ -391,6 +391,21 @@ fn the_command_line_says_what_is_wrong() {
     look(json!({"design": "a.json", "goals": [{"s":"S99","max_db":-10}]}), "S99");
     let (ok, _, e) = run(&["simulate"], &with("ports", json!([])).to_string());
     assert!(!ok && e.contains("no ports"), "{e}");
+    // The stackup beside the arguments comes before one in the current folder, for all commands alike, and is named.
+    let layers = |h: f64| json!([{"copper":"top"},{"er":4.3,"h":h},{"copper":"gnd","plane":true}]).to_string();
+    std::fs::write(dir.join("fab.json"), layers(0.2)).unwrap();
+    std::fs::write(dir.join("sub/fab.json"), layers(0.8)).unwrap();
+    let of = |args: Value, tool: &str| {
+        std::fs::write(dir.join("sub/args.json"), args.to_string()).unwrap();
+        let (ok, o, e) = run(&[tool, "sub/args.json"], "");
+        assert!(ok && o.lines().any(|l| l.starts_with("stackup from ") && l.ends_with("fab.json") && l.contains("sub")), "{tool}: {o}{e}");
+        o
+    };
+    let whole = json!({"design": with("stackup", json!("fab.json"))});
+    of(whole.clone(), "check");
+    assert!(of(whole, "simulate").contains(&r));
+    of(with("stackup", json!("fab.json")), "simulate");
+    of(json!({"stackup": "fab.json", "f_ghz": 2, "lines": [{"layer": "top", "w": 1.5}]}), "line");
     // Files: whole paths, a word when one is replaced, no hidden ones, and the band asked for.
     let query = |a: Value| run(&["query"], &a.to_string());
     let (ok, o, e) = query(json!({"result": r, "export": "x.s4p", "from_ghz": 1.5, "to_ghz": 2, "points": 3}));

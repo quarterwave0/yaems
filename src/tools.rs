@@ -28,6 +28,12 @@ pub type Stop<'a> = &'a (dyn Fn() -> bool + Sync);
 
 /// `stop` is polled during long work and says whether the caller has given up.
 pub fn call(name: &str, args: &Value, stop: Stop) -> Option<ToolResult> {
+    let out = tool(name, args, stop)?;
+    // Another file of the same name may lie elsewhere.
+    Some(out.map(|t| stackup_file(args).map_or(t.clone(), |f| format!("{}\nstackup from {f}", t.trim_end()))))
+}
+
+fn tool(name: &str, args: &Value, stop: Stop) -> Option<ToolResult> {
     match name {
         "line" => Some(line_tool(args, stop)),
         "simulate" => Some(simulate(args, stop)),
@@ -82,23 +88,69 @@ struct LineSpec {
     min: Option<f64>,
 }
 
-/// The layers behind a handle or in a file, and the scale of their lengths.
-fn kept_stackup(at: &str) -> Result<(Value, f64), String> {
-    if store::is_id(at, 's') {
-        let v = store::get(at)?;
-        return Ok((v["layers"].clone(), v["scale"].as_f64().unwrap_or(1.0)));
+/// The file that `at` means in the file `home`: one beside that, or else in the current folder.
+fn beside(at: &str, home: Option<&str>) -> String {
+    let near = home.and_then(|h| std::path::Path::new(h).parent()).map(|p| p.join(at)).filter(|p| p.is_file());
+    near.and_then(|p| p.to_str().map(String::from)).unwrap_or_else(|| at.into())
+}
+
+/// Makes the stackup file that the arguments in the file `home` name, or the design in them, one that is
+/// found from anywhere.
+pub fn settle_stackup(args: &mut Value, home: &str) -> Result<(), String> {
+    for o in ["", "/design"] {
+        if let Some(Value::String(s)) = args.pointer_mut(o).and_then(|o| o.get_mut("stackup")) {
+            kept_stackup(s, Some(home))?;
+            *s = beside(s, Some(home));
+        }
     }
-    let d = design::read(at).map_err(|e| format!("stackup: {e}"))?;
-    let scale = design::scale_of(&d)?;
-    Ok((d.get("stackup").cloned().unwrap_or(d), scale))
+    Ok(())
+}
+
+/// The layers behind a handle or in a file, which may name another one, the scale of their lengths, and the
+/// file that they are in.
+fn kept_stackup(at: &str, home: Option<&str>) -> Result<(Value, f64, Option<String>), String> {
+    if at.is_empty() {
+        return Err("stackup is empty text; give the layers, or the path of a file with them".into());
+    }
+    let mut file = beside(at, home);
+    for _ in 0..8 {
+        if store::is_id(&file, 's') {
+            let v = store::get(&file)?;
+            return Ok((v["layers"].clone(), v["scale"].as_f64().unwrap_or(1.0), None));
+        }
+        let d = design::read(&file).map_err(|e| {
+            let near = home.and_then(|h| std::path::Path::new(h).parent()).filter(|p| file == at && !p.as_os_str().is_empty() && std::path::Path::new(at).is_relative());
+            format!("stackup: {e}{}", near.map_or(String::new(), |p| format!(", nor is there one in {}", p.display())))
+        })?;
+        if let Some(Value::String(next)) = d.get("stackup") {
+            file = beside(next, Some(&file));
+            continue;
+        }
+        let wrong = |e: String| format!("{file}: {e}");
+        let scale = design::scale_of(&d).map_err(wrong)?;
+        let layers = d.get("stackup").cloned().unwrap_or(d);
+        Stack::parse(&layers, scale).map_err(wrong)?;
+        return Ok((layers, scale, Some(file)));
+    }
+    Err(format!("stackup: {at} only names other files, in a circle"))
+}
+
+/// The file that a design, or the arguments of `line`, take their stackup from.
+pub fn stackup_file(args: &Value) -> Option<String> {
+    let (holds, home) = match args.get("design") {
+        Some(Value::String(d)) if store::kind(d).is_none() => (design::read(d).ok()?, Some(d.as_str())),
+        Some(d) => (d.clone(), None),
+        None => (args.clone(), None),
+    };
+    let file = kept_stackup(holds.get("stackup")?.as_str()?, home).ok()?.2?;
+    Some(std::path::absolute(&file).map_or(file, |p| p.display().to_string()))
 }
 
 /// Puts the layers into a design that only names their file or handle, so that it holds all it takes to repeat it.
 /// A file is looked for beside that of the design first.
 pub fn fill_stackup(design: &mut Value, home: Option<&str>) -> Result<(), String> {
     let Some(Value::String(at)) = design.get("stackup") else { return Ok(()) };
-    let beside = home.and_then(|h| std::path::Path::new(h).parent()).map(|p| p.join(at)).filter(|p| p.is_file());
-    let (mut layers, scale) = kept_stackup(beside.as_deref().and_then(|p| p.to_str()).unwrap_or(at))?;
+    let (mut layers, scale, _) = kept_stackup(at, home)?;
     let by = scale / design::scale_of(design)?;
     if by != 1.0 {
         for l in layers.as_array_mut().into_iter().flatten() {
@@ -116,7 +168,7 @@ pub fn fill_stackup(design: &mut Value, home: Option<&str>) -> Result<(), String
 fn load_stackup(v: &Value, scale: f64) -> Result<(Stack, String), String> {
     // Handles and files carry their own units.
     let (layers, scale) = match v {
-        Value::String(at) => kept_stackup(at)?,
+        Value::String(at) => kept_stackup(at, None).map(|k| (k.0, k.1))?,
         v => (v.clone(), scale),
     };
     let stack = Stack::parse(&layers, scale)?;
@@ -1610,6 +1662,27 @@ mod tests {
         assert_eq!(bare(&other).unwrap(), full);
         other["stackup"] = json!("no such file.json");
         assert!(bare(&other).unwrap_err().starts_with("stackup: cannot read"));
+        // The file beside the one that names it, also in arguments and in a design that is named as stackup.
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let thin = json!([{"copper": "top"}, {"er": 4.1, "h": 0.1}, {"copper": "gnd", "plane": true}]);
+        std::fs::write(sub.join("fab.json"), thin.to_string()).unwrap();
+        std::fs::write(sub.join("board.json"), board.to_string()).unwrap();
+        std::fs::write(dir.join("other.json"), json!({"stackup": "sub/board.json"}).to_string()).unwrap();
+        let mut args = json!({"design": board, "stackup": "fab.json"});
+        settle_stackup(&mut args, sub.join("args.json").to_str().unwrap()).unwrap();
+        assert_eq!(bare(&args["design"]).unwrap()["stackup"], thin);
+        assert_eq!(load_stackup(&args["stackup"], 1.0).unwrap().0.0.len(), 3);
+        for v in [json!({"design": sub.join("board.json")}), json!({"stackup": dir.join("other.json")}), args] {
+            assert_eq!(stackup_file(&v).unwrap(), sub.join("fab.json").display().to_string().replace('\\', std::path::MAIN_SEPARATOR_STR));
+        }
+        // Faults of the file carry its name.
+        for (text, say) in [(r#"[{"copper": "top"}, {"er": 4, "h": 0}]"#, "stackup[1].h"), (r#"{"units": "mils", "stackup": []}"#, "unknown units"), ("// 2 layers\n[]", "no comments"), (r#"{"stackup": "bad.json"}"#, "in a circle")] {
+            std::fs::write(dir.join("bad.json"), text).unwrap();
+            other["stackup"] = json!(dir.join("bad.json"));
+            let e = bare(&other).unwrap_err();
+            assert!(e.contains("bad.json") && e.contains(say), "{e}");
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

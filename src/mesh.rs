@@ -2373,7 +2373,8 @@ pub fn build(d: &Design, r: &Region, set: &Settings, seeds: &[usize]) -> Result<
             let barrel = |m: P2| d.vias.iter().any(|v| dist(v.at, m) < 0.6 * v.drill);
             let bare = pts.windows(2).map(|w| along([0.5 * (w[0][0] + w[1][0]), 0.5 * (w[0][1] + w[1][1])], inward, 0.01)).find(|m| s.under(*m).is_none() && !barrel(*m));
             if let Some(m) = bare {
-                return Err(format!("port {}: its ref {} has no copper under the trace end at {}; a port needs ground below its whole width", p.id, d.stack.name(back), d.unit.at(m)));
+                let none = if s.ops.is_empty() { format!(". Nothing is drawn on {0}: if it is all ground, give it \"plane\": true in the stackup", d.stack.name(back)) } else { String::new() };
+                return Err(format!("port {}: its ref {} has no copper under the trace end at {}; a port needs ground below its whole width{none}", p.id, d.stack.name(back), d.unit.at(m)));
             }
             // Where ground ends level with the port, the wall stands on its edge. Nodes of that edge's own
             // would cut the wall's cells in two.

@@ -25,7 +25,7 @@ for name, code in (('kicad', {}), ('tscircuit', {})):
     exec(compile(code, name + '.py', 'exec'), m.__dict__)
 sys.argv[0] = 'yaems import'
 import kicad, tscircuit
-doc = {script}.__doc__.replace('importers/{script}.py', 'yaems import')
+doc = {script}.__doc__.replace('importers/{script}.py', 'yaems import').replace(' and kicad.py beside it', '')
 kicad.run(doc, {script}.read, {})
 ",
         text(include_str!("../importers/kicad.py")),

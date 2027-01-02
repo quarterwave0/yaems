@@ -145,7 +145,10 @@ fn run_tool(name: &str, path: Option<&str>) -> Result<String, String> {
         Some(p) if name == "query" && store::kind(p).is_some() => serde_json::json!({"result": p}),
         Some(p) => match design::read(p)? {
             d if bare(&d) => serde_json::json!({"design": p}),
-            args => args,
+            mut args => {
+                tools::settle_stackup(&mut args, p)?;
+                args
+            }
         },
         None => {
             let mut stdin = std::io::stdin();

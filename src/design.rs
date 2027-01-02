@@ -97,7 +97,8 @@ pub fn read(path: &str) -> Result<Value, String> {
     if text.len() as u64 > MOST {
         return Err(format!("{path} is over {} MB, too large for a design", MOST / 1_000_000));
     }
-    crate::args::parse_once(&text).map_err(|e| format!("{path}: {e}"))
+    let noted = || text.lines().any(|l| l.trim_start().starts_with("//") || l.trim_start().starts_with('#'));
+    crate::args::parse_once(&text).map_err(|e| format!("{path}: {e}{}", if noted() { "; JSON has no comments, so take those out" } else { "" }))
 }
 
 /// The whole path of a file, as a relative one starts wherever the program was started.
@@ -1241,7 +1242,8 @@ pub fn check(path: &str, as_json: bool) -> Result<String, String> {
     let given = read(path)?;
     // Or arguments for a tool, with the design inside.
     let mut call = if given.get("copper").is_none() && given.get("design").is_some() { given } else { json!({"design": given}) };
-    crate::tools::fill_stackup(&mut call["design"], Some(path))?;
+    crate::tools::settle_stackup(&mut call, path)?;
+    let from = crate::tools::stackup_file(&call);
     let v = crate::tools::bare(&call["design"])?;
     let d = Design::parse(&v)?;
     if as_json && !d.made.is_empty() {
@@ -1279,6 +1281,9 @@ pub fn check(path: &str, as_json: bool) -> Result<String, String> {
         }
     }
     let mut out = format!("ok: {} copper layers, {} shapes over {} x {}, {} vias, {} ports, {} parts", names.len(), d.shapes.len(), d.unit.bare((hi[0] - lo[0]).max(0.0)), d.unit.len((hi[1] - lo[1]).max(0.0)), d.vias.len(), d.ports.len(), d.parts.len());
+    if let Some(f) = from {
+        out += &format!("\nstackup from {f}");
+    }
     // What would stop a simulation is a mistake too, and only shows when it is prepared.
     let more = crate::tools::prepare(&call)?;
     if !more.is_empty() {
