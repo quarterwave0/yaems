@@ -1068,6 +1068,17 @@ impl Outline {
                     legs.push((from, n - 1, c + width / 4.0));
                 }
                 out.extend(legs.into_iter().map(|(a, b, by)| strip(&stretched(&pts[a..=b], by), width / 2.0 + c)));
+                // The inner corner of a bend reaches past a leg that is shorter than that, so go around the outline.
+                let inner = |i: usize| if i == 0 || i + 1 >= n { 0.0 } else {
+                    let (a, b) = (dir(i - 1), dir(i));
+                    let (cos, sin) = (a[0] * b[0] + a[1] * b[1], a[0] * b[1] - a[1] * b[0]);
+                    if cos < -0.5 { 0.0 } else { width / 2.0 * sin.abs() / (1.0 + cos) }
+                };
+                if (1..n).any(|i| (pts[i][0] - pts[i - 1][0]).hypot(pts[i][1] - pts[i - 1][1]) < inner(i - 1) + inner(i)) {
+                    let p = self.polygon();
+                    let sides = (0..p.len()).map(|i| [p[i], p[(i + 1) % p.len()]]).filter(|s| s[0] != s[1]);
+                    out.extend(sides.map(|s| strip(&stretched(&s, c), c)));
+                }
                 out
             }
             // The outline moved out, side by side, with sides that meet at a point: a round pad would
