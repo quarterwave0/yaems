@@ -469,10 +469,11 @@ enum Run {
 
 /// `detail` is given for a single mesh at signoff, whose result says nothing about convergence.
 fn result_key(v: &Value, band: (f64, f64), fidelity: Fidelity, detail: Option<f64>) -> String {
-    // With a coil and a capacitor, what 0.2.0 and before stored may have passed by a resonance.
-    let has = |k: &str| v["parts"].as_array().into_iter().flatten().any(|p| p.get(k).is_some());
-    let look = has("l_nh") && has("c_pf");
-    store::id('r', &if look { json!([SOLVER, v, band, fidelity, detail, "tuned"]) } else { json!([SOLVER, v, band, fidelity, detail]) })
+    // What 0.2.1 and before stored may count a part four times, have a pour touch a trace that turns back, or
+    // have passed by the resonance of a coil and a capacitor.
+    let any = |list: &str, k: &str| v[list].as_array().into_iter().flatten().any(|p| p.get(k).is_some());
+    let look = any("parts", "from") || any("ports", "to") || any("copper", "pour");
+    store::id('r', &if look { json!([SOLVER, v, band, fidelity, detail, "once"]) } else { json!([SOLVER, v, band, fidelity, detail]) })
 }
 
 fn band_of(sweep: Option<(f64, f64)>, a: &SimArgs) -> Result<(f64, f64), String> {

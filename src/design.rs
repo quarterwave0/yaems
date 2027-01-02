@@ -1045,7 +1045,30 @@ impl Outline {
     /// Polygons whose union covers everything within `c` of the shape.
     fn grown(&self, c: f64) -> Vec<Vec<P2>> {
         match self {
-            Outline::Path { pts, width } => vec![strip(&stretched(pts, c), width / 2.0 + c)],
+            Outline::Path { pts, width } => {
+                let mut out = vec![strip(&stretched(pts, c), width / 2.0 + c)];
+                // Where a path turns back, its bevelled corner hardly moves out, so each leg goes on beyond it.
+                let (mut from, n) = (0, pts.len());
+                let dir = |i: usize| {
+                    let (a, b) = (pts[i], pts[i + 1]);
+                    let l = (b[0] - a[0]).hypot(b[1] - a[1]);
+                    [(b[0] - a[0]) / l, (b[1] - a[1]) / l]
+                };
+                let mut legs = vec![];
+                for i in 1..n.saturating_sub(1) {
+                    let (a, b) = (dir(i - 1), dir(i));
+                    let half = (0.5 * (1.0 + a[0] * b[0] + a[1] * b[1])).max(0.0).sqrt();
+                    if half < 0.5 {
+                        legs.push((from, i, c + half * width / 2.0));
+                        from = i;
+                    }
+                }
+                if !legs.is_empty() {
+                    legs.push((from, n - 1, c + width / 4.0));
+                }
+                out.extend(legs.into_iter().map(|(a, b, by)| strip(&stretched(&pts[a..=b], by), width / 2.0 + c)));
+                out
+            }
             // The outline moved out, side by side, with sides that meet at a point: a round pad would
             // else get a hole with teeth. Corners sharper than square keep square ends.
             Outline::Poly(p) => {
