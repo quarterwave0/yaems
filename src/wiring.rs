@@ -169,24 +169,31 @@ fn warnings(d: &Design, wrong: &mut Vec<String>) -> Vec<String> {
         met.push(to);
     }
     let mut all = Groups(wired.0.clone());
+    // What lies between two ends, off the middle line on both sides, as they may sit on one edge:
+    // whether any of it is bare, and the first copper that belongs to neither.
+    let between = |l: usize, from: [f64; 2], to: [f64; 2], own: [usize; 2]| {
+        let (e, len) = ([to[0] - from[0], to[1] - from[1]], (to[0] - from[0]).hypot(to[1] - from[1]).max(1e-9));
+        let steps = (len / 0.02).ceil().clamp(2.0, 2000.0);
+        let mut bare = false;
+        for k in 1..steps as usize {
+            let t = k as f64 / steps;
+            let q = [from[0] + t * e[0], from[1] + t * e[1]];
+            let beside = [1.0, -1.0].map(|s| piece(l, [q[0] - s * 0.005 * e[1] / len, q[1] + s * 0.005 * e[0] / len]));
+            bare |= beside == [None, None];
+            if let [Some(i), Some(j)] = beside && i == j && !own.contains(&i) {
+                let net = at(l, q).and_then(|x| x.1).map_or(String::new(), |n| format!(" of net {n}"));
+                return (bare, Some(format!("{net} at {} on {}", d.unit.at(q), d.stack.name(l))));
+            }
+        }
+        (bare, None)
+    };
     // Part ends and the ground points of ports.
     let mut ends: Vec<End> = vec![];
     for p in &d.parts {
         if let (Some(a), Some(b)) = (at(p.layer, p.from), at(p.layer, p.to)) {
-            // What lies between the ends, off the middle line on both sides, as they may sit on one edge.
-            let (e, len) = ([p.to[0] - p.from[0], p.to[1] - p.from[1]], (p.to[0] - p.from[0]).hypot(p.to[1] - p.from[1]).max(1e-9));
-            let steps = (len / 0.02).ceil().clamp(2.0, 2000.0);
-            let mut bare = false;
-            for k in 1..steps as usize {
-                let t = k as f64 / steps;
-                let q = [p.from[0] + t * e[0], p.from[1] + t * e[1]];
-                let beside = [1.0, -1.0].map(|s| piece(p.layer, [q[0] - s * 0.005 * e[1] / len, q[1] + s * 0.005 * e[0] / len]));
-                bare |= beside == [None, None];
-                if let [Some(i), Some(j)] = beside && i == j && i != a.0 && i != b.0 {
-                    let net = at(p.layer, q).and_then(|x| x.1).map_or(String::new(), |n| format!(" of net {n}"));
-                    wrong.push(format!("{} runs across other copper{net} at {} on {}, and a part cannot bridge copper. End that copper on both sides of it, or lead it around", p.name, d.unit.at(q), d.stack.name(p.layer)));
-                    break;
-                }
+            let (bare, over) = between(p.layer, p.from, p.to, [a.0, b.0]);
+            if let Some(o) = over {
+                wrong.push(format!("{} runs across other copper{o}, and a part cannot bridge copper. End that copper on both sides of it, or lead it around", p.name));
             }
             if a.0 == b.0 && !bare {
                 out.push(format!("{} is shorted by the copper it sits on, with no gap between its ends at {} and {}", p.name, d.unit.at(p.from), d.unit.at(p.to)));
@@ -207,6 +214,9 @@ fn warnings(d: &Design, wrong: &mut Vec<String>) -> Vec<String> {
         if let Return::Point(t) = p.back
             && let Some(b) = at(p.layer, t)
         {
+            if let Some(o) = between(p.layer, p.at, t, [a.0, b.0]).1 {
+                wrong.push(format!("port {} runs across other copper{o} on the way to its ground point, and a port cannot bridge copper. End that copper on both sides of it, or put \"to\" on the nearest edge of the ground beside it", p.id));
+            }
             fed.push((a.0, b.0));
             ends.push(End { what: format!("port {} ground point", p.id), at: t, piece: b.0, net: b.1, part: false });
         }
@@ -457,6 +467,12 @@ mod tests {
         let over = json!([halves[0], halves[1], {"layer":"top","net":"M","path":[[10,-5],[10,5]],"width":0.3}]);
         assert!(look(over, ends.clone(), part([9.0, 0.0], [11.0, 0.0])).starts_with("R1 runs across other copper of net M at (9.8"));
         assert_eq!(look(json!(halves), ends.clone(), part([9.0, 0.0], [11.0, 0.0])), " | ");
+        // A port over a trace, and over nothing.
+        let across = json!([port(1, "top", 0.0, 0.0), {"id":2,"at":[9,0],"layer":"top","to":[11,0]}]);
+        let pad = json!({"layer":"top","net":"GND","path":[[11,0],[20,0]],"width":1.5});
+        let mid = json!({"layer":"top","net":"M","path":[[10,-5],[10,5]],"width":0.3});
+        assert!(look(json!([halves[0], pad, mid]), across.clone(), json!([])).starts_with("port 2 runs across other copper of net M at (9.8"));
+        assert!(!look(json!([halves[0], pad]), across, json!([])).contains("runs across"));
         // A part along the side of one trace, and across a slot in it.
         let whole = line("top", 0.0, 20.0, "A");
         assert!(look(json!([whole]), ends.clone(), part([10.0, 0.75], [12.0, 0.75])).starts_with(" | R1 is shorted by the copper"));
