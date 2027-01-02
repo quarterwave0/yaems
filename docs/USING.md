@@ -94,13 +94,13 @@ It does not do:
 
 ## From a KiCad board
 
-`importers/kicad.py` cuts some nets out of a board file and writes them as a design: tracks, pads, pours, vias, stackup, ports at the pads, and R, L and C as parts. It needs only Python, not KiCad, and never changes the board.
+`yaems import` cuts some nets out of a board file and writes them as a design: tracks, pads, pours, vias, stackup, ports at the pads, and R, L and C as parts. It needs Python, but not KiCad, and never changes the board.
 
 The first line lists the nets, the second takes two of them:
 
 ```
-python3 importers/kicad.py board.kicad_pcb
-python3 importers/kicad.py board.kicad_pcb RF_IN ANT --band 2,3 -o rf.json
+./yaems import board.kicad_pcb
+./yaems import board.kicad_pcb RF_IN ANT --band 2,3 -o rf.json
 ./yaems simulate rf.json
 ```
 
@@ -114,16 +114,16 @@ Most board files do not say what laminate the fab uses. Write it down once, and 
 
 Layers count from top to bottom, whatever they are called, so the same file works for KiCad and tscircuit boards. Designs made by hand and the `line` tool take it as well: `"stackup": "fab.json"`, if the layers have the names used there. Any YAEMS design with the right stackup does as well.
 
-It is a separate script on purpose: YAEMS itself knows no EDA suite, and any other tool can write the same JSON.
+Two scripts do the work, `kicad.py` and `tscircuit.py` in [importers](../importers), which also run alone. They are apart from the solver on purpose: any other tool can write the same JSON.
 
 ## From a tscircuit board
 
-`importers/tscircuit.py` does the same with the Circuit JSON that tscircuit makes of a board, and takes the same options. It needs Python and `kicad.py` beside it.
+The same with the Circuit JSON that tscircuit makes of a board, and with the same options:
 
 ```
 tsci export board.tsx -o board.circuit.json
-python3 importers/tscircuit.py board.circuit.json
-python3 importers/tscircuit.py board.circuit.json "J1.pin1" net.ANT --band 2,3 -o rf.json
+./yaems import board.circuit.json
+./yaems import board.circuit.json "J1.pin1" net.ANT --band 2,3 -o rf.json
 ./yaems simulate rf.json
 ```
 

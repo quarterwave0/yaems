@@ -11,4 +11,4 @@ description: Design and check RF copper on a PCB with the yaems tools. Use for t
 
 Read every warning in an answer, and pass on what it means. Laminate goes on forever in the model: antennas near a board edge resonate 2 to 3% higher than shown. Connectors, enclosures, bond wires and chip antennas are outside what it can do; say so instead of forcing it.
 
-For a KiCad or tscircuit board, the archive on the releases page has `importers/kicad.py` and `importers/tscircuit.py`. They cut nets out of a `.kicad_pcb` file, or out of the Circuit JSON that `tsci export board.tsx -o board.circuit.json` writes.
+For a KiCad or tscircuit board, `npx -y @remdemango/yaems@0.2.1 import board.kicad_pcb RF_IN ANT -o rf.json` cuts nets out of it into a design. For tscircuit, give it the Circuit JSON that `tsci export board.tsx -o board.circuit.json` writes. Without nets it lists them, and `import board.kicad_pcb --help` shows all options. It needs Python.
