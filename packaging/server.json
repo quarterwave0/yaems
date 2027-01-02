@@ -3,12 +3,12 @@
   "name": "io.github.quarterwave0/yaems",
   "description": "RF simulation for PCBs: S-parameters, antennas, filters, line impedance, voltage drop",
   "repository": {"url": "https://github.com/quarterwave0/yaems", "source": "github"},
-  "version": "0.3.1",
+  "version": "0.3.2",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "@remdemango/yaems",
-      "version": "0.3.1",
+      "version": "0.3.2",
       "runtimeHint": "npx",
       "transport": {"type": "stdio"},
       "packageArguments": [{"type": "positional", "value": "mcp"}],

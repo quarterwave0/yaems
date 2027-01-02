@@ -24,7 +24,8 @@ jobs:
     defaults:
       run:
         shell: bash
-    env: {CARGO_PROFILE_RELEASE_LTO: "off", CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"}
+    # Tested in the same folder as in the release workflow, so that what passes here passes there.
+    env: {CARGO_PROFILE_RELEASE_LTO: "off", CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16", CARGO_TARGET_DIR: target/test}
     steps:
       - uses: actions/checkout@v7
       - run: rustup show
@@ -41,7 +42,7 @@ jobs:
       - run: cargo build --release --locked
       - name: KiCad and tscircuit import
         run: |
-          ${{ matrix.python }} tests/kicad/test.py target/release/yaems
-          ${{ matrix.python }} tests/kicad/odd.py target/release/yaems
-          ${{ matrix.python }} tests/tscircuit/test.py target/release/yaems
-          ${{ matrix.python }} tests/tscircuit/odd.py target/release/yaems
+          ${{ matrix.python }} tests/kicad/test.py target/test/release/yaems
+          ${{ matrix.python }} tests/kicad/odd.py target/test/release/yaems
+          ${{ matrix.python }} tests/tscircuit/test.py target/test/release/yaems
+          ${{ matrix.python }} tests/tscircuit/odd.py target/test/release/yaems

@@ -3,7 +3,7 @@ name: rf-pcb
 description: Design and check RF copper on a PCB with the yaems tools, on KiCad and tscircuit boards or from scratch. Use for trace impedance, differential pairs, printed filters and couplers, matching networks, planar antennas, vias in a signal path, and voltage drop in power copper, and whenever someone names yaems.
 ---
 
-`yaems` below is `npx -y @remdemango/yaems@0.3.1` in a shell. The tools `line`, `simulate`, `optimize`, `query` and `dc` are there over MCP.
+`yaems` below is `npx -y @remdemango/yaems@0.3.2` in a shell. The tools `line`, `simulate`, `optimize`, `query` and `dc` are there over MCP.
 
 **A board that exists**: do not copy its layout by hand, import it.
 
